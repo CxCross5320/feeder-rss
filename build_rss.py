@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-Feeder RSS Automation Pipeline (v5 - 3-Tier Fetch: requests -> curl_cffi -> Playwright + Gemini 3.5 Flash-Lite)
+Feeder RSS Automation Pipeline (v5.1 - Final 31-Feed Production Build)
 - Mirrors 13 EN/JA feeds with Traditional Chinese (Taiwan) title translation via Gemini API
 - Mirrors 1 ZH-CN feed (藍點網) with OpenCC (s2twp) conversion (no AI quota used)
-- Tier-2 fallback: curl_cffi (Chrome/Safari TLS fingerprint + HTTP/2) for Cloudflare 403/520
-- Tier-3 fallback: Headless Playwright Chromium for AWS WAF JS challenges (HTTP 202) & stubborn blocks
-- Extended timeout & zh-TW locale headers for slow .gov.tw endpoints
-- Generates a twice-daily (06:40 & 20:40 CST) cross-category AI Digest RSS across all 32 sources
+- Tier-2 fallback: curl_cffi (Chrome/Safari TLS fingerprint + HTTP/2) for Cloudflare 403/520 (Noisy Pixel)
+- Tier-3 fallback: Headless Playwright Chromium for AWS WAF JS challenges (QooApp HTTP 202)
+- Generates a twice-daily (06:40 & 20:40 CST) cross-category AI Digest RSS across 31 cloud-accessible sources
+  (衛福部食藥署 - 本署新聞 is kept as a direct local feed in Feeder only)
 - Publishes static XML feeds and a status dashboard to ./public for GitHub Pages
 """
 
@@ -110,7 +110,7 @@ GAMBLING_BLOCK_RE = re.compile(
 
 INVALID_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
-# Complete v12 32-feed lineup
+# 31 cloud-accessible feeds (FDA kept direct-only in Feeder due to overseas datacenter IP block)
 FEEDS: List[Dict[str, Any]] = [
     # 1. 科技與系統避雷
     {"category": "1. 科技與系統避雷", "name": "Ars Technica", "slug": "ars_technica", "lang": "en", "mode": "translate", "url": "https://feeds.arstechnica.com/arstechnica/index"},
@@ -132,7 +132,6 @@ FEEDS: List[Dict[str, Any]] = [
     {"category": "3. 國內外時事與民生", "name": "中央社 - 生活", "slug": "cna_life", "lang": "zh-tw", "mode": "digest", "url": "https://feeds.feedburner.com/rsscna/lifehealth"},
     {"category": "3. 國內外時事與民生", "name": "中央社 - 政治", "slug": "cna_politics", "lang": "zh-tw", "mode": "digest", "url": "https://feeds.feedburner.com/rsscna/politics"},
     {"category": "3. 國內外時事與民生", "name": "內政部 - 新聞發布", "slug": "moi_news", "lang": "zh-tw", "mode": "digest", "url": "https://www.moi.gov.tw/OpenData.aspx?SN=76F358C679FAD4CF"},
-    {"category": "3. 國內外時事與民生", "name": "衛福部食藥署 - 本署新聞", "slug": "fda_news", "lang": "zh-tw", "mode": "digest", "url": "https://www.fda.gov.tw/TC/rssNews.ashx"},
     {"category": "3. 國內外時事與民生", "name": "BBC News - World", "slug": "bbc_world", "lang": "en", "mode": "translate", "url": "https://feeds.bbci.co.uk/news/world/rss.xml"},
     {"category": "3. 國內外時事與民生", "name": "CNA 亞洲新聞台 - Asia", "slug": "cna_asia", "lang": "en", "mode": "translate", "url": "https://www.channelnewsasia.com/api/v1/rss-outbound-feed?_format=xml&category=6511"},
     {"category": "3. 國內外時事與民生", "name": "nippon.com 日本網", "slug": "nippon_hk", "lang": "zh-tw", "mode": "digest", "url": "https://www.nippon.com/list/feed/rss_hk"},
@@ -337,13 +336,11 @@ def _fetch_via_curl_cffi(url: str, timeout_s: int = FETCH_HARD_DEADLINE) -> Tupl
             if parsed.entries:
                 return (parsed, f"curl_cffi({profile})")
             last_err = f"curl_cffi({profile}): HTTP {resp.status_code} but 0 entries"
-            # HTTP 202 is an AWS WAF JS challenge; switching browser profile without JS won't solve it
             if resp.status_code == 202:
                 break
         except Exception as exc:
             err_str = str(exc)[:90]
             last_err = f"curl_cffi({profile}) {type(exc).__name__}: {err_str}"
-            # If the server timed out with 0 bytes, skip redundant second profile
             if "timed out" in err_str.lower() or "timeout" in type(exc).__name__.lower():
                 break
     return (None, last_err)
@@ -471,7 +468,6 @@ def rescue_feeds_with_playwright(
                     init_status = resp.status if resp else 0
                     log(f"[PW] {name}: initial navigation HTTP {init_status} ({time.monotonic() - t0:.1f}s)")
 
-                    # Fast path: server returned valid RSS directly on first load
                     if resp and init_status == 200:
                         try:
                             body = resp.body()
@@ -485,13 +481,11 @@ def rescue_feeds_with_playwright(
                         except Exception:
                             pass
 
-                    # JS-challenge path (e.g. AWS WAF HTTP 202): wait for challenge JS to set cookies & verify via same-origin fetch
                     last_status = init_status
                     got_feed = False
-                    for step in range(1, 8):  # up to ~14 seconds
+                    for step in range(1, 8):
                         page.wait_for_timeout(2000)
 
-                        # 1) Try same-origin browser fetch (exact browser TLS/HTTP2/cookies/sec-ch-ua)
                         try:
                             res = page.evaluate(
                                 """async (targetUrl) => {
@@ -518,7 +512,6 @@ def rescue_feeds_with_playwright(
                                     )
                                     break
                         except Exception:
-                            # Context may be mid-reload after WAF challenge completes; try context.request
                             try:
                                 api_resp = context.request.get(url, timeout=12000)
                                 last_status = api_resp.status
@@ -639,7 +632,7 @@ def call_gemini(
                     break
 
                 if resp.status_code == 400:
-                    break  # Try next fallback model
+                    break
 
                 if resp.status_code == 429:
                     if attempt < 2 and time_remaining() > 40:
@@ -1011,7 +1004,7 @@ def build_digest_rss_xml(digests: List[Dict[str, Any]]) -> str:
         "    <title>AI 每日重點總報（早晚雙報）</title>",
         f"    <link>{xml_escape(BASE_URL + '/')}</link>",
         f'    <atom:link href="{xml_escape(self_url)}" rel="self" type="application/rss+xml" />',
-        "    <description>每日 06:40 與 20:40（台灣時間）自動彙整 32 條精選來源的跨分類事實總報。</description>",
+        "    <description>每日 06:40 與 20:40（台灣時間）自動彙整 31 條精選來源的跨分類事實總報。</description>",
         f"    <lastBuildDate>{format_rfc2822(dt.datetime.now(dt.timezone.utc))}</lastBuildDate>",
     ]
 
