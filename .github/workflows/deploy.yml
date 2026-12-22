@@ -7,13 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       force_digest:
-        description: '手動執行時強制產出一篇即時重點總報'
+        description: '手動執行時強制產出一篇即時重點總報（首次驗證建議先選 false）'
         required: false
-        default: 'true'
+        default: 'false'
         type: choice
         options:
-          - 'true'
           - 'false'
+          - 'true'
 
 permissions:
   contents: read
@@ -30,6 +30,7 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
+    timeout-minutes: 8
 
     steps:
       - name: Checkout repository
@@ -55,9 +56,9 @@ jobs:
       - name: Build mirrored RSS feeds and Daily Digest
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          PAGES_BASE_URL: "https://cxcross5320.github.io/feeder-rss"
+          PAGES_BASE_URL: "[https://cxcross5320.github.io/feeder-rss](https://cxcross5320.github.io/feeder-rss)"
           FORCE_DIGEST: ${{ inputs.force_digest || 'false' }}
-        run: python build_rss.py
+        run: python -u build_rss.py
 
       - name: Setup Pages
         uses: actions/configure-pages@v5
