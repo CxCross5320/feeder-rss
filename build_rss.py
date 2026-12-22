@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """
-Feeder RSS Automation Pipeline (v4 - curl_cffi Anti-Block Fallback + Gemini 3.5 Flash-Lite)
+Feeder RSS Automation Pipeline (v5 - 3-Tier Fetch: requests -> curl_cffi -> Playwright + Gemini 3.5 Flash-Lite)
 - Mirrors 13 EN/JA feeds with Traditional Chinese (Taiwan) title translation via Gemini API
 - Mirrors 1 ZH-CN feed (藍點網) with OpenCC (s2twp) conversion (no AI quota used)
-- Auto-fallback to curl_cffi (Chrome/Safari TLS fingerprint + HTTP/2) when requests is blocked (403/520/empty)
+- Tier-2 fallback: curl_cffi (Chrome/Safari TLS fingerprint + HTTP/2) for Cloudflare 403/520
+- Tier-3 fallback: Headless Playwright Chromium for AWS WAF JS challenges (HTTP 202) & stubborn blocks
+- Extended timeout & zh-TW locale headers for slow .gov.tw endpoints
 - Generates a twice-daily (06:40 & 20:40 CST) cross-category AI Digest RSS across all 32 sources
 - Publishes static XML feeds and a status dashboard to ./public for GitHub Pages
 """
@@ -17,6 +19,7 @@ import html
 import json
 import os
 import re
+import shutil
 import sys
 import time
 import urllib3
@@ -33,6 +36,11 @@ try:
 except ImportError:
     curl_requests = None
 
+try:
+    from playwright.sync_api import sync_playwright
+except ImportError:
+    sync_playwright = None
+
 # Force line-buffered real-time logs in GitHub Actions
 try:
     sys.stdout.reconfigure(line_buffering=True)
@@ -47,7 +55,7 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 # =============================================================================
 
 START_MONO = time.monotonic()
-TIME_BUDGET_SECONDS = 300  # Hard safety budget (5m) before saving & deploying
+TIME_BUDGET_SECONDS = 320  # Hard safety budget (~5m20s) before saving & deploying
 
 TZ_TW = dt.timezone(dt.timedelta(hours=8))
 BASE_URL = os.environ.get("PAGES_BASE_URL", "https://cxcross5320.github.io/feeder-rss").rstrip("/")
@@ -65,7 +73,10 @@ CACHE_DIR = Path("cache")
 FETCH_WORKERS = 8
 FETCH_CONNECT_TIMEOUT = 6
 FETCH_READ_TIMEOUT = 12
-FETCH_HARD_DEADLINE = 18  # Wall-clock cap per feed
+FETCH_HARD_DEADLINE = 18  # Wall-clock cap per normal feed
+GOV_CONNECT_TIMEOUT = 10
+GOV_READ_TIMEOUT = 28
+GOV_HARD_DEADLINE = 35    # Extended cap for slow Taiwan .gov.tw endpoints
 FETCH_MAX_BYTES = 5 * 1024 * 1024  # 5 MB safety cap
 
 MAX_ITEMS_PER_MIRROR = 25
@@ -77,13 +88,16 @@ DIGEST_LOOKBACK_HOURS = 15
 DIGEST_MAX_PER_CATEGORY = 28
 DIGEST_MAX_UNDATED_PER_SOURCE = 5
 
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+
 HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/131.0.0.0 Safari/537.36"
-    ),
+    "User-Agent": USER_AGENT,
     "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+    "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7",
 }
 
 GAMBLING_BLOCK_RE = re.compile(
@@ -262,12 +276,26 @@ def fetch_remote_fallback_xml(slug: str) -> Optional[str]:
     return None
 
 
-def _download_with_deadline(url: str, verify_ssl: bool = True) -> bytes:
-    deadline = time.monotonic() + FETCH_HARD_DEADLINE
+# =============================================================================
+# 3-Tier Feed Fetcher (requests -> curl_cffi -> Headless Playwright)
+# =============================================================================
+
+def _download_with_deadline(
+    url: str,
+    verify_ssl: bool = True,
+    connect_timeout: int = FETCH_CONNECT_TIMEOUT,
+    read_timeout: int = FETCH_READ_TIMEOUT,
+    hard_deadline: int = FETCH_HARD_DEADLINE,
+    extra_headers: Optional[Dict[str, str]] = None,
+) -> bytes:
+    deadline = time.monotonic() + hard_deadline
+    req_headers = dict(HEADERS)
+    if extra_headers:
+        req_headers.update(extra_headers)
     with requests.get(
         url,
-        headers=HEADERS,
-        timeout=(FETCH_CONNECT_TIMEOUT, FETCH_READ_TIMEOUT),
+        headers=req_headers,
+        timeout=(connect_timeout, read_timeout),
         stream=True,
         verify=verify_ssl,
     ) as resp:
@@ -281,12 +309,12 @@ def _download_with_deadline(url: str, verify_ssl: bool = True) -> bytes:
                 if total > FETCH_MAX_BYTES:
                     raise ValueError(f"Response exceeded {FETCH_MAX_BYTES} bytes")
             if time.monotonic() > deadline:
-                raise TimeoutError(f"Hard deadline ({FETCH_HARD_DEADLINE}s) exceeded")
+                raise TimeoutError(f"Hard deadline ({hard_deadline}s) exceeded")
         return b"".join(chunks)
 
 
-def _fetch_via_curl_cffi(url: str) -> Tuple[Optional[feedparser.FeedParserDict], str]:
-    """Fallback fetcher using curl_cffi browser TLS fingerprint & HTTP/2 impersonation."""
+def _fetch_via_curl_cffi(url: str, timeout_s: int = FETCH_HARD_DEADLINE) -> Tuple[Optional[feedparser.FeedParserDict], str]:
+    """Tier-2 fallback using curl_cffi browser TLS fingerprint & HTTP/2 impersonation."""
     if curl_requests is None:
         return (None, "curl_cffi not installed")
 
@@ -296,9 +324,9 @@ def _fetch_via_curl_cffi(url: str) -> Tuple[Optional[feedparser.FeedParserDict],
             resp = curl_requests.get(
                 url,
                 impersonate=profile,
-                timeout=FETCH_HARD_DEADLINE,
+                timeout=timeout_s,
                 allow_redirects=True,
-                headers={"Accept-Language": "en-US,en;q=0.9,zh-TW;q=0.8"},
+                headers={"Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7"},
             )
             resp.raise_for_status()
             content = resp.content
@@ -309,24 +337,41 @@ def _fetch_via_curl_cffi(url: str) -> Tuple[Optional[feedparser.FeedParserDict],
             if parsed.entries:
                 return (parsed, f"curl_cffi({profile})")
             last_err = f"curl_cffi({profile}): HTTP {resp.status_code} but 0 entries"
+            # HTTP 202 is an AWS WAF JS challenge; switching browser profile without JS won't solve it
+            if resp.status_code == 202:
+                break
         except Exception as exc:
-            last_err = f"curl_cffi({profile}) {type(exc).__name__}: {str(exc)[:90]}"
+            err_str = str(exc)[:90]
+            last_err = f"curl_cffi({profile}) {type(exc).__name__}: {err_str}"
+            # If the server timed out with 0 bytes, skip redundant second profile
+            if "timed out" in err_str.lower() or "timeout" in type(exc).__name__.lower():
+                break
     return (None, last_err)
 
 
 def fetch_feed(cfg: Dict[str, Any]) -> Tuple[str, Optional[feedparser.FeedParserDict], str]:
-    """Returns (slug, parsed_or_none, status_note)."""
+    """Tier-1 (requests) + Tier-2 (curl_cffi). Returns (slug, parsed_or_none, status_note)."""
     slug = cfg["slug"]
     url = cfg["url"]
     name = cfg["name"]
+    is_gov = ".gov.tw" in url.lower()
     t0 = time.monotonic()
+
+    c_to = GOV_CONNECT_TIMEOUT if is_gov else FETCH_CONNECT_TIMEOUT
+    r_to = GOV_READ_TIMEOUT if is_gov else FETCH_READ_TIMEOUT
+    h_dl = GOV_HARD_DEADLINE if is_gov else FETCH_HARD_DEADLINE
+    extra_h = {"Connection": "close"} if is_gov else None
 
     primary_err: Optional[str] = None
     try:
         try:
-            content = _download_with_deadline(url, verify_ssl=True)
+            content = _download_with_deadline(
+                url, verify_ssl=True, connect_timeout=c_to, read_timeout=r_to, hard_deadline=h_dl, extra_headers=extra_h
+            )
         except requests.exceptions.SSLError:
-            content = _download_with_deadline(url, verify_ssl=False)
+            content = _download_with_deadline(
+                url, verify_ssl=False, connect_timeout=c_to, read_timeout=r_to, hard_deadline=h_dl, extra_headers=extra_h
+            )
 
         parsed = feedparser.parse(content)
         if parsed.entries:
@@ -337,11 +382,11 @@ def fetch_feed(cfg: Dict[str, Any]) -> Tuple[str, Optional[feedparser.FeedParser
     except Exception as exc:
         primary_err = f"{type(exc).__name__}: {str(exc)[:100]}"
 
-    # Automatic fallback via curl_cffi browser impersonation (rescues Cloudflare 403/520 & JS challenges)
+    # Tier-2 fallback via curl_cffi
     if curl_requests is not None:
         dt_mid = time.monotonic() - t0
         log(f"[FEED] RETRY({dt_mid:4.1f}s) {name} -> {primary_err} | trying curl_cffi...")
-        cf_parsed, cf_note = _fetch_via_curl_cffi(url)
+        cf_parsed, cf_note = _fetch_via_curl_cffi(url, timeout_s=h_dl)
         dt_s = time.monotonic() - t0
         if cf_parsed and cf_parsed.entries:
             log(f"[FEED] OK   ({dt_s:4.1f}s, {len(cf_parsed.entries):3d} items) {name} [{cf_note}]")
@@ -353,6 +398,166 @@ def fetch_feed(cfg: Dict[str, Any]) -> Tuple[str, Optional[feedparser.FeedParser
     dt_s = time.monotonic() - t0
     log(f"[FEED] FAIL ({dt_s:4.1f}s) {name} -> {primary_err}")
     return (slug, None, primary_err)
+
+
+def _launch_playwright_browser(p: Any) -> Tuple[Any, str]:
+    """Launches headless Chromium using pre-installed Chrome if available, else bundled Chromium."""
+    launch_args = [
+        "--disable-blink-features=AutomationControlled",
+        "--no-sandbox",
+        "--disable-dev-shm-usage",
+    ]
+    chrome_bin = shutil.which("google-chrome") or shutil.which("google-chrome-stable")
+    if chrome_bin:
+        try:
+            return (p.chromium.launch(executable_path=chrome_bin, headless=True, args=launch_args), "system-chrome")
+        except Exception as exc:
+            log(f"[PW] System Chrome launch failed ({exc}); falling back to bundled Chromium...")
+
+    return (p.chromium.launch(headless=True, args=launch_args), "playwright-chromium")
+
+
+def rescue_feeds_with_playwright(
+    failed_cfgs: List[Dict[str, Any]],
+    parsed_feeds: Dict[str, feedparser.FeedParserDict],
+    fetch_notes: Dict[str, str],
+) -> int:
+    """
+    Tier-3 rescue: runs a single headless Chromium instance sequentially for feeds blocked by
+    AWS WAF JS challenges (HTTP 202) or strict browser checks. Returns count of rescued feeds.
+    """
+    if not failed_cfgs:
+        return 0
+    if sync_playwright is None:
+        log("[PW] Playwright is not installed; skipping Tier-3 browser rescue.")
+        return 0
+    if time_remaining() < 75:
+        log(f"[PW] Skipping Tier-3 rescue (only {time_remaining():.0f}s left in budget).")
+        return 0
+
+    rescued = 0
+    log(f"[PW] Attempting Tier-3 Playwright rescue for {len(failed_cfgs)} failed feed(s)...")
+
+    try:
+        with sync_playwright() as p:
+            browser, engine_label = _launch_playwright_browser(p)
+            log(f"[PW] Browser launched ({engine_label})")
+
+            for cfg in failed_cfgs:
+                if time_remaining() < 55:
+                    log("[PW] Stopping Tier-3 rescue early to preserve time budget.")
+                    break
+
+                slug = cfg["slug"]
+                url = cfg["url"]
+                name = cfg["name"]
+                is_gov = ".gov.tw" in url.lower()
+                nav_timeout_ms = 28000 if is_gov else 22000
+                t0 = time.monotonic()
+
+                context = browser.new_context(
+                    user_agent=USER_AGENT,
+                    locale="zh-TW",
+                    timezone_id="Asia/Taipei",
+                    ignore_https_errors=True,
+                )
+                context.add_init_script(
+                    "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+                )
+                page = context.new_page()
+
+                try:
+                    resp = page.goto(url, wait_until="domcontentloaded", timeout=nav_timeout_ms)
+                    init_status = resp.status if resp else 0
+                    log(f"[PW] {name}: initial navigation HTTP {init_status} ({time.monotonic() - t0:.1f}s)")
+
+                    # Fast path: server returned valid RSS directly on first load
+                    if resp and init_status == 200:
+                        try:
+                            body = resp.body()
+                            parsed = feedparser.parse(body)
+                            if parsed.entries:
+                                parsed_feeds[slug] = parsed
+                                fetch_notes[slug] = "playwright"
+                                rescued += 1
+                                log(f"[PW] OK   ({time.monotonic() - t0:4.1f}s, {len(parsed.entries):3d} items) {name} [playwright]")
+                                continue
+                        except Exception:
+                            pass
+
+                    # JS-challenge path (e.g. AWS WAF HTTP 202): wait for challenge JS to set cookies & verify via same-origin fetch
+                    last_status = init_status
+                    got_feed = False
+                    for step in range(1, 8):  # up to ~14 seconds
+                        page.wait_for_timeout(2000)
+
+                        # 1) Try same-origin browser fetch (exact browser TLS/HTTP2/cookies/sec-ch-ua)
+                        try:
+                            res = page.evaluate(
+                                """async (targetUrl) => {
+                                    const r = await fetch(targetUrl, {
+                                        credentials: 'include',
+                                        headers: {'Accept': 'application/rss+xml, application/xml, text/xml, */*'}
+                                    });
+                                    return {status: r.status, text: await r.text()};
+                                }""",
+                                url,
+                            )
+                            last_status = res.get("status", 0)
+                            text = res.get("text") or ""
+                            if last_status == 200 and text:
+                                parsed = feedparser.parse(text.encode("utf-8"))
+                                if parsed.entries:
+                                    parsed_feeds[slug] = parsed
+                                    fetch_notes[slug] = "playwright"
+                                    rescued += 1
+                                    got_feed = True
+                                    log(
+                                        f"[PW] OK   ({time.monotonic() - t0:4.1f}s, {len(parsed.entries):3d} items) "
+                                        f"{name} [playwright solved at step {step}]"
+                                    )
+                                    break
+                        except Exception:
+                            # Context may be mid-reload after WAF challenge completes; try context.request
+                            try:
+                                api_resp = context.request.get(url, timeout=12000)
+                                last_status = api_resp.status
+                                if last_status == 200:
+                                    parsed = feedparser.parse(api_resp.body())
+                                    if parsed.entries:
+                                        parsed_feeds[slug] = parsed
+                                        fetch_notes[slug] = "playwright"
+                                        rescued += 1
+                                        got_feed = True
+                                        log(
+                                            f"[PW] OK   ({time.monotonic() - t0:4.1f}s, {len(parsed.entries):3d} items) "
+                                            f"{name} [playwright/req solved at step {step}]"
+                                        )
+                                        break
+                            except Exception:
+                                pass
+
+                    if not got_feed:
+                        cookie_names = [c.get("name", "") for c in context.cookies()]
+                        pw_note = f"playwright: HTTP {last_status}, 0 entries (cookies={','.join(cookie_names[:4]) or 'none'})"
+                        fetch_notes[slug] = f"{fetch_notes.get(slug, '')} | {pw_note}"
+                        log(f"[PW] FAIL ({time.monotonic() - t0:4.1f}s) {name} -> {pw_note}")
+
+                except Exception as exc:
+                    pw_note = f"playwright {type(exc).__name__}: {str(exc)[:90]}"
+                    fetch_notes[slug] = f"{fetch_notes.get(slug, '')} | {pw_note}"
+                    log(f"[PW] FAIL ({time.monotonic() - t0:4.1f}s) {name} -> {pw_note}")
+                finally:
+                    try:
+                        context.close()
+                    except Exception:
+                        pass
+
+            browser.close()
+    except Exception as exc:
+        log(f"[PW] Playwright engine error: {type(exc).__name__}: {str(exc)[:140]}")
+
+    return rescued
 
 
 # =============================================================================
@@ -865,8 +1070,14 @@ def build_index_html(
     abort_note = f"<div style='color:#facc15'><strong>API 備註：</strong>{html.escape(_GEMINI_ABORT_REASON)}</div>" if _GEMINI_ABORT_REASON else ""
 
     fetch_line = f"{fetch_summary['ok']} / {fetch_summary['total']} 成功"
-    if fetch_summary.get("rescued", 0) > 0:
-        fetch_line += f"（含 curl_cffi 救援 {fetch_summary['rescued']} 條）"
+    rescue_parts = []
+    if fetch_summary.get("rescued_cffi", 0) > 0:
+        rescue_parts.append(f"curl_cffi 救援 {fetch_summary['rescued_cffi']} 條")
+    if fetch_summary.get("rescued_pw", 0) > 0:
+        rescue_parts.append(f"Playwright 救援 {fetch_summary['rescued_pw']} 條")
+    if rescue_parts:
+        fetch_line += f"（含{'、'.join(rescue_parts)}）"
+
     failed_digest_html = ""
     if fetch_summary.get("failed_digest_only"):
         items = "、".join(
@@ -921,7 +1132,10 @@ def build_index_html(
 def main() -> int:
     now_utc = dt.datetime.now(dt.timezone.utc)
     now_tw = now_utc.astimezone(TZ_TW)
-    log(f"[START] RSS pipeline started at {now_tw.strftime('%Y-%m-%d %H:%M:%S CST')} (curl_cffi={'ON' if curl_requests else 'OFF'})")
+    log(
+        f"[START] RSS pipeline started at {now_tw.strftime('%Y-%m-%d %H:%M:%S CST')} "
+        f"(curl_cffi={'ON' if curl_requests else 'OFF'}, playwright={'ON' if sync_playwright else 'OFF'})"
+    )
 
     FEEDS_DIR.mkdir(parents=True, exist_ok=True)
     STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -935,7 +1149,7 @@ def main() -> int:
     need_digest = digest_slot is not None
     log(f"[CONFIG] need_digest={need_digest} slot={digest_slot}")
 
-    # 1. Parallel fetch of needed feeds
+    # 1. Parallel Tier-1 (requests) + Tier-2 (curl_cffi) fetch
     target_feeds = [cfg for cfg in FEEDS if need_digest or cfg["mode"] != "digest"]
     log(f"[FETCH] Fetching {len(target_feeds)} feeds in parallel (workers={FETCH_WORKERS})...")
 
@@ -949,7 +1163,11 @@ def main() -> int:
             if parsed:
                 parsed_feeds[slug] = parsed
 
-    rescued_count = sum(1 for slug in parsed_feeds if fetch_notes.get(slug, "").startswith("curl_cffi"))
+    # 1b. Sequential Tier-3 (Playwright) rescue ONLY for feeds that failed Tier-1 & Tier-2
+    still_failed_cfgs = [cfg for cfg in target_feeds if cfg["slug"] not in parsed_feeds]
+    rescued_pw = rescue_feeds_with_playwright(still_failed_cfgs, parsed_feeds, fetch_notes)
+
+    rescued_cffi = sum(1 for slug in parsed_feeds if fetch_notes.get(slug, "").startswith("curl_cffi"))
     failed_digest_only = [
         {"name": cfg["name"], "note": fetch_notes.get(cfg["slug"], "fetch failed")}
         for cfg in target_feeds
@@ -958,10 +1176,14 @@ def main() -> int:
     fetch_summary = {
         "ok": len(parsed_feeds),
         "total": len(target_feeds),
-        "rescued": rescued_count,
+        "rescued_cffi": rescued_cffi,
+        "rescued_pw": rescued_pw,
         "failed_digest_only": failed_digest_only,
     }
-    log(f"[FETCH] Done: {len(parsed_feeds)}/{len(target_feeds)} feeds succeeded (curl_cffi rescued: {rescued_count}).")
+    log(
+        f"[FETCH] Done: {len(parsed_feeds)}/{len(target_feeds)} feeds succeeded "
+        f"(curl_cffi={rescued_cffi}, playwright={rescued_pw})."
+    )
 
     # 2. Collect untranslated EN/JA titles across mirrored feeds
     pending_trans: List[Tuple[str, str, str]] = []
