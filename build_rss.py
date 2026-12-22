@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Feeder RSS Automation Pipeline (v2 - Parallel Fetch, Live Logs, Time-Budget Safe)
+Feeder RSS Automation Pipeline (v3 - Gemini 3.5 Flash-Lite, Parallel Fetch, Live Logs)
 - Mirrors 13 EN/JA feeds with Traditional Chinese (Taiwan) title translation via Gemini API
 - Mirrors 1 ZH-CN feed (藍點網) with OpenCC (s2twp) conversion (no AI quota used)
 - Generates a twice-daily (06:40 & 20:40 CST) cross-category AI Digest RSS
@@ -20,7 +20,7 @@ import sys
 import time
 import urllib3
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from xml.sax.saxutils import escape as xml_escape
 
 import feedparser
@@ -41,13 +41,15 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 # =============================================================================
 
 START_MONO = time.monotonic()
-TIME_BUDGET_SECONDS = 260  # Hard safety budget (~4m20s) before saving & deploying
+TIME_BUDGET_SECONDS = 300  # Hard safety budget (5m) before saving & deploying
 
 TZ_TW = dt.timezone(dt.timedelta(hours=8))
 BASE_URL = os.environ.get("PAGES_BASE_URL", "https://cxcross5320.github.io/feeder-rss").rstrip("/")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-GEMINI_MODELS = ["models/gemini-flash-latest", "gemini-2.5-flash"]
+
+# Primary: fast, high-quota Flash-Lite (explicitly recommended by API 404 notice); Fallback: Flash Latest
+GEMINI_MODELS = ["models/gemini-3.5-flash-lite", "models/gemini-flash-latest"]
 
 PUBLIC_DIR = Path("public")
 FEEDS_DIR = PUBLIC_DIR / "feeds"
@@ -55,13 +57,14 @@ STATE_DIR = PUBLIC_DIR / "state"
 CACHE_DIR = Path("cache")
 
 FETCH_WORKERS = 8
-FETCH_CONNECT_TIMEOUT = 8
+FETCH_CONNECT_TIMEOUT = 6
 FETCH_READ_TIMEOUT = 12
-FETCH_HARD_DEADLINE = 18  # Wall-clock cap per feed (guards against drip responses)
+FETCH_HARD_DEADLINE = 18  # Wall-clock cap per feed
 FETCH_MAX_BYTES = 5 * 1024 * 1024  # 5 MB safety cap
 
 MAX_ITEMS_PER_MIRROR = 25
-TRANSLATION_BATCH_SIZE = 50
+TRANSLATION_BATCH_SIZE = 35
+TRANSLATION_BATCH_SLEEP = 6
 MAX_DIGEST_ARCHIVE = 40
 TRANSLATION_TTL_DAYS = 60
 DIGEST_LOOKBACK_HOURS = 15
@@ -136,9 +139,10 @@ FEEDS: List[Dict[str, Any]] = [
 
 CC_S2TWP = OpenCC("s2twp")
 
-# Runtime flags for Gemini client
+# Runtime state for Gemini client
 _GEMINI_ABORT_REASON: Optional[str] = None
-_SUPPORT_REASONING_EFFORT: bool = True
+_DEAD_MODELS: Set[str] = set()
+_LAST_USED_MODEL: Optional[str] = None
 
 
 # =============================================================================
@@ -304,7 +308,7 @@ def fetch_feed(cfg: Dict[str, Any]) -> Tuple[str, Optional[feedparser.FeedParser
 
 
 # =============================================================================
-# Gemini OpenAI-Compatible Client (Fast, Observable, Fail-Fast on Quota)
+# Gemini OpenAI-Compatible Client
 # =============================================================================
 
 def call_gemini(
@@ -312,11 +316,10 @@ def call_gemini(
     user_prompt: str,
     temperature: float = 0.2,
     max_tokens: int = 8192,
-    disable_thinking: bool = False,
-    read_timeout: int = 50,
+    read_timeout: int = 60,
     tag: str = "gemini",
 ) -> Optional[str]:
-    global _GEMINI_ABORT_REASON, _SUPPORT_REASONING_EFFORT
+    global _GEMINI_ABORT_REASON, _LAST_USED_MODEL
 
     if _GEMINI_ABORT_REASON:
         log(f"[GEMINI:{tag}] Skipped (prior abort: {_GEMINI_ABORT_REASON})")
@@ -336,11 +339,10 @@ def call_gemini(
     }
 
     for model in GEMINI_MODELS:
-        use_reasoning = disable_thinking and _SUPPORT_REASONING_EFFORT
-        attempts = 2
-        attempt = 0
-        while attempt < attempts:
-            attempt += 1
+        if model in _DEAD_MODELS:
+            continue
+
+        for attempt in range(1, 3):
             payload: Dict[str, Any] = {
                 "model": model,
                 "messages": [
@@ -350,8 +352,6 @@ def call_gemini(
                 "temperature": temperature,
                 "max_tokens": max_tokens,
             }
-            if use_reasoning:
-                payload["reasoning_effort"] = "none"
 
             t0 = time.monotonic()
             try:
@@ -362,50 +362,46 @@ def call_gemini(
                     timeout=(10, read_timeout),
                 )
                 dt_s = time.monotonic() - t0
+
                 if resp.status_code == 200:
                     data = resp.json()
-                    content = (data.get("choices") or [{}])[0].get("message", {}).get("content", "")
+                    content = ((data.get("choices") or [{}])[0].get("message", {}).get("content") or "").strip()
                     if content:
+                        _LAST_USED_MODEL = model
                         log(f"[GEMINI:{tag}] OK ({dt_s:.1f}s, {len(content)} chars, model={model})")
-                        return content.strip()
+                        return content
                     log(f"[GEMINI:{tag}] Empty content ({dt_s:.1f}s, model={model})")
                     return None
 
-                snippet = resp.text[:240].replace("\n", " ")
+                snippet = resp.text[:260].replace("\n", " ")
                 log(f"[GEMINI:{tag}] HTTP {resp.status_code} ({dt_s:.1f}s, model={model}): {snippet}")
 
                 if resp.status_code in (401, 403):
                     _GEMINI_ABORT_REASON = f"Auth/Permission error HTTP {resp.status_code}"
                     return None
 
-                if resp.status_code == 400 and use_reasoning:
-                    # Endpoint/model may reject reasoning_effort; retry immediately without it
-                    log(f"[GEMINI:{tag}] Retrying without reasoning_effort parameter...")
-                    _SUPPORT_REASONING_EFFORT = False
-                    use_reasoning = False
-                    attempt -= 1
-                    continue
+                if resp.status_code == 404:
+                    _DEAD_MODELS.add(model)
+                    log(f"[GEMINI:{tag}] Marked {model} unavailable (404), trying next model...")
+                    break
 
-                if resp.status_code in (400, 404):
+                if resp.status_code == 400:
                     break  # Try next fallback model
 
                 if resp.status_code == 429:
-                    low = snippet.lower()
-                    if any(k in low for k in ("perday", "per_day", "daily", "quota exceeded")):
-                        _GEMINI_ABORT_REASON = "Daily quota exhausted (429)"
-                        return None
-                    if attempt < attempts and time_remaining() > 35:
-                        wait_s = 12
-                        log(f"[GEMINI:{tag}] Rate-limited (429), sleeping {wait_s}s then retrying once...")
+                    if attempt < 2 and time_remaining() > 40:
+                        wait_s = 20
+                        log(f"[GEMINI:{tag}] Rate-limited (429), sleeping {wait_s}s before retry...")
                         time.sleep(wait_s)
                         continue
-                    # Do not spin forever across fallback models on 429
-                    _GEMINI_ABORT_REASON = "Persistent rate limit (429)"
-                    return None
+                    # Move to fallback model on persistent 429
+                    break
 
                 if resp.status_code in (500, 502, 503, 504):
-                    if attempt < attempts and time_remaining() > 35:
-                        time.sleep(5)
+                    if attempt < 2 and time_remaining() > 35:
+                        wait_s = 6
+                        log(f"[GEMINI:{tag}] Server busy ({resp.status_code}), sleeping {wait_s}s...")
+                        time.sleep(wait_s)
                         continue
                     break
 
@@ -413,10 +409,11 @@ def call_gemini(
             except Exception as exc:
                 dt_s = time.monotonic() - t0
                 log(f"[GEMINI:{tag}] Request error ({dt_s:.1f}s, model={model}): {type(exc).__name__}: {str(exc)[:120]}")
-                if attempt < attempts and time_remaining() > 35:
-                    time.sleep(3)
+                if attempt < 2 and time_remaining() > 35:
+                    time.sleep(4)
                     continue
                 break
+
     return None
 
 
@@ -474,8 +471,7 @@ def translate_titles_batch(
             user_prompt,
             temperature=0.1,
             max_tokens=8192,
-            disable_thinking=True,
-            read_timeout=45,
+            read_timeout=60,
             tag=f"batch-{b_idx}/{total_batches}",
         )
         parsed = extract_json_object(raw or "")
@@ -495,7 +491,7 @@ def translate_titles_batch(
             log(f"[WARN] Batch {b_idx}/{total_batches}: failed to parse JSON response")
 
         if i + TRANSLATION_BATCH_SIZE < len(pending) and not _GEMINI_ABORT_REASON:
-            time.sleep(3)
+            time.sleep(TRANSLATION_BATCH_SLEEP)
 
 
 def prune_translation_cache(cache: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
@@ -743,8 +739,7 @@ def generate_digest_html(
         user_prompt,
         temperature=0.25,
         max_tokens=6000,
-        disable_thinking=True,
-        read_timeout=65,
+        read_timeout=75,
         tag="digest",
     )
     if not raw:
@@ -816,6 +811,7 @@ def build_index_html(
         )
 
     latest_digest_title = html.escape(digests[0]["title"]) if digests else "尚未產出"
+    model_info = html.escape(_LAST_USED_MODEL or "本輪未呼叫")
     abort_note = f"<div style='color:#facc15'><strong>API 備註：</strong>{html.escape(_GEMINI_ABORT_REASON)}</div>" if _GEMINI_ABORT_REASON else ""
 
     return f"""<!DOCTYPE html>
@@ -839,6 +835,7 @@ def build_index_html(
   <h1>Feeder RSS 自動化中繼站</h1>
   <div class="card">
     <div><strong>最後更新（台灣時間）：</strong>{now_tw.strftime('%Y-%m-%d %H:%M:%S')}</div>
+    <div><strong>本次使用模型：</strong>{model_info}</div>
     <div><strong>每日重點總報：</strong><a href="feeds/daily_digest.xml">feeds/daily_digest.xml</a>（共保留 {len(digests)} 期，最新：{latest_digest_title}）</div>
     {abort_note}
   </div>
