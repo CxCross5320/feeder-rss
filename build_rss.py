@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Feeder RSS Automation Pipeline (v5.3 - Final 30-Feed Production Build)
+Feeder RSS Automation Pipeline (v5.4 - Landian Full-Text s2twp + 30-Feed Production Build)
 - Mirrors 12 EN/JA feeds with Traditional Chinese (Taiwan) title translation via Gemini API
-- Mirrors 1 ZH-CN feed (藍點網) with OpenCC (s2twp) conversion (no AI quota used)
+- Mirrors 1 ZH-CN feed (藍點網) with full-article extraction + OpenCC (s2twp) conversion (zero AI quota used)
 - Tier-2 fallback: curl_cffi (Chrome/Safari TLS fingerprint + HTTP/2)
 - Tier-3 fallback: Headless Playwright Chromium for AWS WAF JS challenges (QooApp HTTP 202)
 - Local cache + remote fallback XML retention to prevent empty feeds during transient source outages
@@ -23,7 +23,9 @@ import re
 import shutil
 import sys
 import time
+import urllib.parse
 import urllib3
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 from xml.sax.saxutils import escape as xml_escape
@@ -86,6 +88,8 @@ TRANSLATION_BATCH_SIZE = 35
 TRANSLATION_BATCH_SLEEP = 6
 MAX_DIGEST_ARCHIVE = 40
 TRANSLATION_TTL_DAYS = 60
+FULLTEXT_TTL_DAYS = 21
+FULLTEXT_MAX_CACHE = 80
 DIGEST_LOOKBACK_HOURS = 15
 DIGEST_MAX_PER_CATEGORY = 28
 DIGEST_MAX_UNDATED_PER_SOURCE = 5
@@ -99,6 +103,12 @@ USER_AGENT = (
 HEADERS = {
     "User-Agent": USER_AGENT,
     "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+    "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7",
+}
+
+HTML_HEADERS = {
+    "User-Agent": USER_AGENT,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7",
 }
 
@@ -116,7 +126,7 @@ INVALID_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 FEEDS: List[Dict[str, Any]] = [
     # 1. 科技與系統避雷
     {"category": "1. 科技與系統避雷", "name": "Ars Technica", "slug": "ars_technica", "lang": "en", "mode": "translate", "url": "https://feeds.arstechnica.com/arstechnica/index"},
-    {"category": "1. 科技與系統避雷", "name": "藍點網", "slug": "landian", "lang": "zh-cn", "mode": "s2twp", "url": "https://www.landian.news/feed"},
+    {"category": "1. 科技與系統避雷", "name": "藍點網", "slug": "landian", "lang": "zh-cn", "mode": "s2twp", "fetch_fulltext": True, "url": "https://www.landian.news/feed"},
     {"category": "1. 科技與系統避雷", "name": "TechNews 科技新報 - 半導體", "slug": "technews_semi", "lang": "zh-tw", "mode": "digest", "url": "https://technews.tw/category/component/semiconductor/feed/"},
     {"category": "1. 科技與系統避雷", "name": "TechNews 科技新報 - 能源科技", "slug": "technews_energy", "lang": "zh-tw", "mode": "digest", "url": "https://technews.tw/category/%E8%83%BD%E6%BA%90%E7%A7%91%E6%8A%80/feed/"},
     {"category": "1. 科技與系統避雷", "name": "iThome 資安頻道", "slug": "ithome_security", "lang": "zh-tw", "mode": "digest", "url": "https://www.ithome.com.tw/rss/security"},
@@ -214,6 +224,10 @@ def title_key(lang: str, title: str) -> str:
     return hashlib.sha256(f"{lang}::{title.strip()}".encode("utf-8")).hexdigest()[:24]
 
 
+def url_key(url: str) -> str:
+    return hashlib.sha256(url.strip().encode("utf-8")).hexdigest()[:24]
+
+
 def parse_entry_dt(entry: Any) -> Optional[dt.datetime]:
     for attr in ("published_parsed", "updated_parsed", "created_parsed"):
         st = getattr(entry, attr, None) or entry.get(attr)
@@ -284,6 +298,234 @@ def load_fallback_xml(slug: str) -> Optional[str]:
     except Exception:
         pass
     return None
+
+
+# =============================================================================
+# Full-Text HTML Extractor for s2twp feeds (e.g. 藍點網) - Zero AI Quota
+# =============================================================================
+
+_VOID_TAGS = {"br", "hr", "img", "source", "wbr"}
+_SKIP_TAGS = {"script", "style", "noscript", "iframe", "ins", "form", "button", "svg", "nav", "aside", "footer", "header"}
+_ALLOWED_TAGS = {
+    "p", "br", "hr", "h2", "h3", "h4", "ul", "ol", "li", "blockquote",
+    "pre", "code", "strong", "b", "em", "i", "a", "img", "figure", "figcaption",
+    "table", "thead", "tbody", "tr", "th", "td",
+}
+_CONTENT_CLASS_RE = re.compile(
+    r"(?:^|\s)(?:entry-content|post-content|article-content|single-content|post_content|article_content)(?:\s|$)",
+    re.IGNORECASE,
+)
+_NOISE_CLASS_RE = re.compile(
+    r"(?:share|related|recommend|advert|ad-|ads-|comment|copyright|author-box|post-nav|breadcrumb|toc|tag-list|widget)",
+    re.IGNORECASE,
+)
+
+
+class _ArticleContentExtractor(HTMLParser):
+    """Lightweight stdlib HTML parser that extracts clean WordPress/blog article body HTML."""
+
+    def __init__(self, base_url: str, target_mode: str = "class") -> None:
+        super().__init__(convert_charrefs=False)
+        self.base_url = base_url
+        self.target_mode = target_mode  # "class" or "article"
+        self.capturing = False
+        self.capture_depth = 0
+        self.skip_depth = 0
+        self.done = False
+        self.chunks: List[str] = []
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        if self.done:
+            return
+        t = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        cls = attr_map.get("class", "")
+        el_id = attr_map.get("id", "")
+
+        if not self.capturing:
+            if self.target_mode == "class" and t in ("div", "section", "article") and _CONTENT_CLASS_RE.search(cls):
+                self.capturing = True
+                self.capture_depth = 1
+                return
+            if self.target_mode == "article" and t == "article":
+                self.capturing = True
+                self.capture_depth = 1
+                return
+            return
+
+        if t not in _VOID_TAGS:
+            self.capture_depth += 1
+
+        if self.skip_depth > 0:
+            if t not in _VOID_TAGS:
+                self.skip_depth += 1
+            return
+
+        if t in _SKIP_TAGS or _NOISE_CLASS_RE.search(f"{cls} {el_id}"):
+            if t not in _VOID_TAGS:
+                self.skip_depth = 1
+            return
+
+        if t not in _ALLOWED_TAGS:
+            return
+
+        if t == "img":
+            src = (
+                attr_map.get("data-original")
+                or attr_map.get("data-src")
+                or attr_map.get("data-lazy-src")
+                or attr_map.get("src")
+                or ""
+            ).strip()
+            if not src or src.startswith("data:"):
+                return
+            src = urllib.parse.urljoin(self.base_url, src)
+            alt = html.escape(attr_map.get("alt", ""), quote=True)
+            self.chunks.append(f'<img src="{html.escape(src, quote=True)}" alt="{alt}" />')
+        elif t == "a":
+            href = (attr_map.get("href") or "").strip()
+            if href and not href.lower().startswith("javascript:"):
+                href = urllib.parse.urljoin(self.base_url, href)
+                self.chunks.append(f'<a href="{html.escape(href, quote=True)}">')
+            else:
+                self.chunks.append("<a>")
+        elif t in _VOID_TAGS:
+            self.chunks.append(f"<{t} />")
+        else:
+            self.chunks.append(f"<{t}>")
+
+    def handle_endtag(self, tag: str) -> None:
+        if self.done or not self.capturing:
+            return
+        t = tag.lower()
+        if t in _VOID_TAGS:
+            return
+
+        self.capture_depth -= 1
+        if self.capture_depth <= 0:
+            self.capturing = False
+            self.done = True
+            return
+
+        if self.skip_depth > 0:
+            self.skip_depth -= 1
+            return
+
+        if t in _ALLOWED_TAGS:
+            self.chunks.append(f"</{t}>")
+
+    def handle_data(self, data: str) -> None:
+        if self.capturing and self.skip_depth == 0:
+            self.chunks.append(data)
+
+    def handle_entityref(self, name: str) -> None:
+        if self.capturing and self.skip_depth == 0:
+            self.chunks.append(f"&{name};")
+
+    def handle_charref(self, name: str) -> None:
+        if self.capturing and self.skip_depth == 0:
+            self.chunks.append(f"&#{name};")
+
+
+def extract_article_body_html(page_html: str, base_url: str) -> Optional[str]:
+    if not page_html:
+        return None
+    for mode in ("class", "article"):
+        parser = _ArticleContentExtractor(base_url=base_url, target_mode=mode)
+        try:
+            parser.feed(page_html)
+            parser.close()
+        except Exception:
+            continue
+        body_html = "".join(parser.chunks).strip()
+        body_html = re.sub(r"(?:<p>\s*</p>\s*)+", "", body_html)
+        if len(strip_html(body_html)) >= 80:
+            return body_html
+    return None
+
+
+def _fetch_article_html(url: str) -> Optional[str]:
+    try:
+        resp = requests.get(url, headers=HTML_HEADERS, timeout=(6, 12), allow_redirects=True)
+        if resp.status_code == 200 and resp.text:
+            return resp.text
+    except Exception:
+        pass
+
+    if curl_requests is not None:
+        try:
+            resp = curl_requests.get(url, impersonate="chrome", timeout=15, allow_redirects=True, headers=HTML_HEADERS)
+            if resp.status_code == 200 and resp.text:
+                return resp.text
+        except Exception:
+            pass
+    return None
+
+
+def populate_s2twp_fulltext(
+    feed_cfg: Dict[str, Any],
+    parsed: feedparser.FeedParserDict,
+    fulltext_cache: Dict[str, Dict[str, Any]],
+) -> Tuple[Dict[str, str], int]:
+    """
+    Fetches and converts full article HTML for s2twp feeds (cached by URL).
+    Returns (url_to_zh_tw_html_map, fulltext_count).
+    """
+    now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+    to_fetch: List[Tuple[str, str]] = []
+    result_map: Dict[str, str] = {}
+
+    for entry in parsed.entries[:MAX_ITEMS_PER_MIRROR]:
+        link = (entry.get("link") or "").strip()
+        if not link:
+            continue
+        k = url_key(link)
+        cached = fulltext_cache.get(k)
+        if cached and cached.get("html"):
+            result_map[link] = cached["html"]
+        else:
+            to_fetch.append((k, link))
+
+    if to_fetch:
+        log(f"[FULLTEXT] {feed_cfg['name']}: fetching {len(to_fetch)} new article(s)...")
+        fetched_ok = 0
+
+        def _worker(item: Tuple[str, str]) -> Tuple[str, str, Optional[str]]:
+            k, link = item
+            raw_page = _fetch_article_html(link)
+            if not raw_page:
+                return (k, link, None)
+            extracted = extract_article_body_html(raw_page, base_url=link)
+            if not extracted:
+                return (k, link, None)
+            return (k, link, convert_html_s2twp(extracted))
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            for k, link, zh_html in pool.map(_worker, to_fetch):
+                if zh_html:
+                    fulltext_cache[k] = {"url": link, "html": zh_html, "ts": now_iso}
+                    result_map[link] = zh_html
+                    fetched_ok += 1
+
+        log(f"[FULLTEXT] {feed_cfg['name']}: fetched & converted {fetched_ok}/{len(to_fetch)} new article(s).")
+
+    return (result_map, len(result_map))
+
+
+def prune_fulltext_cache(cache: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=FULLTEXT_TTL_DAYS)
+    kept: List[Tuple[str, Dict[str, Any], dt.datetime]] = []
+    for k, v in cache.items():
+        try:
+            ts = dt.datetime.fromisoformat(v.get("ts", ""))
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=dt.timezone.utc)
+            if ts >= cutoff:
+                kept.append((k, v, ts))
+        except Exception:
+            kept.append((k, v, dt.datetime.now(dt.timezone.utc)))
+    kept.sort(key=lambda x: x[2], reverse=True)
+    return {k: v for k, v, _ in kept[:FULLTEXT_MAX_CACHE]}
 
 
 # =============================================================================
@@ -790,6 +1032,7 @@ def build_mirror_rss_xml(
     feed_cfg: Dict[str, Any],
     parsed: feedparser.FeedParserDict,
     title_map: Dict[str, str],
+    fulltext_map: Optional[Dict[str, str]] = None,
 ) -> Tuple[str, int, int]:
     """Returns (xml_text, total_items, translated_items)."""
     channel_title = feed_cfg["name"]
@@ -860,6 +1103,8 @@ def build_mirror_rss_xml(
             content_html = convert_html_s2twp(content_html)
             if author:
                 author = CC_S2TWP.convert(author)
+            if fulltext_map and link in fulltext_map:
+                content_html = fulltext_map[link]
 
         lines.append("    <item>")
         lines.append(f"      <title>{xml_escape(clean_xml_text(final_title))}</title>")
@@ -923,7 +1168,6 @@ def decide_digest_slot(
         stamp = now_tw.strftime("%Y-%m-%d-%H%M")
         return (f"digest-manual-{stamp}", f"{date_str} 測試總報（{now_tw.strftime('%H:%M')}）")
 
-    # When manually clearing digests without force_digest, leave archive empty even during digest windows
     if clear_digests:
         return None
 
@@ -1058,7 +1302,11 @@ def build_index_html(
         note = st.get("note", "OK")
         via = f"〔{html.escape(note)}〕" if st["ok"] and note != "OK" else ""
         if st["ok"]:
-            badge = f"OK（{st['count']} 篇／已譯 {st['translated']}）{via}"
+            if st["mode"] == "s2twp":
+                ft_count = st.get("fulltext", 0)
+                badge = f"OK（{st['count']} 篇／全文簡轉繁 {ft_count}）{via}"
+            else:
+                badge = f"OK（{st['count']} 篇／標題已譯 {st['translated']}）{via}"
             color = "#4ade80"
         elif st["fallback"]:
             badge = f"FALLBACK（沿用舊檔；{html.escape(note)}）"
@@ -1067,11 +1315,12 @@ def build_index_html(
             badge = f"FAIL（{html.escape(note)}）"
             color = "#f87171"
 
+        mode_label = "全文簡轉繁 (OpenCC)" if st["mode"] == "s2twp" else "標題翻譯"
         rows.append(
             f"<tr>"
             f"<td>{html.escape(st['category'])}</td>"
             f"<td>{html.escape(st['name'])}</td>"
-            f"<td>{html.escape(st['mode'])}</td>"
+            f"<td>{mode_label}</td>"
             f"<td style='color:{color};font-weight:600'>{badge}</td>"
             f"<td><a href='feeds/{st['slug']}.xml'>feeds/{st['slug']}.xml</a></td>"
             f"</tr>"
@@ -1125,7 +1374,7 @@ def build_index_html(
     {failed_digest_html}
     {abort_note}
   </div>
-  <h2>鏡像翻譯來源（{len(mirror_status)} 條）</h2>
+  <h2>標題翻譯／簡轉繁鏡像來源（{len(mirror_status)} 條）</h2>
   <div class="card">
     <table>
       <thead><tr><th>分類</th><th>來源</th><th>模式</th><th>狀態</th><th>RSS 網址</th></tr></thead>
@@ -1158,6 +1407,7 @@ def main() -> int:
     CACHE_FEEDS_DIR.mkdir(parents=True, exist_ok=True)
 
     trans_cache: Dict[str, Dict[str, Any]] = load_json_state("translations.json", {})
+    fulltext_cache: Dict[str, Dict[str, Any]] = load_json_state("fulltext.json", {})
     if clear_digests:
         log("[DIGEST] CLEAR_DIGESTS=true -> resetting archived digests to empty list.")
         digests: List[Dict[str, Any]] = []
@@ -1228,7 +1478,7 @@ def main() -> int:
     if pending_trans:
         translate_titles_batch(pending_trans, trans_cache)
 
-    # 3. Write 13 mirrored XML files (with local cache backup)
+    # 3. Write 13 mirrored XML files (with full-text s2twp for 藍點網 + local cache backup)
     mirror_status: List[Dict[str, Any]] = []
     for cfg in FEEDS:
         if cfg["mode"] not in ("translate", "s2twp"):
@@ -1240,14 +1490,19 @@ def main() -> int:
 
         if parsed:
             tmap: Dict[str, str] = {}
+            ft_map: Dict[str, str] = {}
+            ft_count = 0
+
             if cfg["mode"] == "translate":
                 for entry in parsed.entries[:MAX_ITEMS_PER_MIRROR]:
                     orig = html.unescape((entry.get("title") or "").strip())
                     k = title_key(cfg["lang"], orig)
                     if k in trans_cache and trans_cache[k].get("zh"):
                         tmap[orig] = trans_cache[k]["zh"]
+            elif cfg["mode"] == "s2twp" and cfg.get("fetch_fulltext"):
+                ft_map, ft_count = populate_s2twp_fulltext(cfg, parsed, fulltext_cache)
 
-            xml_text, total_items, trans_items = build_mirror_rss_xml(cfg, parsed, tmap)
+            xml_text, total_items, trans_items = build_mirror_rss_xml(cfg, parsed, tmap, fulltext_map=ft_map)
             out_path.write_text(xml_text, encoding="utf-8")
             cache_xml_path.write_text(xml_text, encoding="utf-8")
             mirror_status.append({
@@ -1259,6 +1514,7 @@ def main() -> int:
                 "fallback": False,
                 "count": total_items,
                 "translated": trans_items,
+                "fulltext": ft_count,
                 "note": fetch_notes.get(slug, "OK"),
             })
         else:
@@ -1277,6 +1533,7 @@ def main() -> int:
                 "fallback": bool(fallback_xml),
                 "count": 0,
                 "translated": 0,
+                "fulltext": 0,
                 "note": fetch_notes.get(slug, "fetch failed"),
             })
 
@@ -1361,12 +1618,14 @@ def main() -> int:
     (PUBLIC_DIR / "index.html").write_text(build_index_html(now_tw, mirror_status, digests, fetch_summary), encoding="utf-8")
     (PUBLIC_DIR / ".nojekyll").write_text("", encoding="utf-8")
 
-    # Persist pruned cache & state
+    # Persist pruned caches & state
     trans_cache = prune_translation_cache(trans_cache)
+    fulltext_cache = prune_fulltext_cache(fulltext_cache)
     save_json_state("translations.json", trans_cache)
+    save_json_state("fulltext.json", fulltext_cache)
     save_json_state("digests.json", digests)
 
-    log(f"[DONE] Translation cache: {len(trans_cache)}, Digests archived: {len(digests)}")
+    log(f"[DONE] Translation cache: {len(trans_cache)}, Fulltext cache: {len(fulltext_cache)}, Digests archived: {len(digests)}")
     return 0
 
 
