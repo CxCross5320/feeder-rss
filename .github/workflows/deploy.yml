@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       force_digest:
-        description: '手動執行時強制產出一篇即時重點總報（首次驗證建議先選 false）'
+        description: '手動執行時強制產出一篇即時重點總報'
         required: false
         default: 'false'
         type: choice
@@ -30,7 +30,7 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
@@ -44,6 +44,15 @@ jobs:
 
       - name: Install dependencies
         run: pip install -r requirements.txt
+
+      - name: Ensure Chromium available for Playwright fallback
+        run: |
+          if command -v google-chrome >/dev/null 2>&1; then
+            echo "Using pre-installed Google Chrome: $(google-chrome --version)"
+          else
+            echo "Google Chrome not found; installing Playwright Chromium..."
+            playwright install chromium --with-deps
+          fi
 
       - name: Restore RSS state cache
         uses: actions/cache@v4
