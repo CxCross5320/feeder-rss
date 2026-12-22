@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-Feeder RSS Automation Pipeline (v5.2 - Final 31-Feed Build + Manual Clear Digests Toggle)
-- Mirrors 13 EN/JA feeds with Traditional Chinese (Taiwan) title translation via Gemini API
+Feeder RSS Automation Pipeline (v5.3 - Final 30-Feed Production Build)
+- Mirrors 12 EN/JA feeds with Traditional Chinese (Taiwan) title translation via Gemini API
 - Mirrors 1 ZH-CN feed (藍點網) with OpenCC (s2twp) conversion (no AI quota used)
-- Tier-2 fallback: curl_cffi (Chrome/Safari TLS fingerprint + HTTP/2) for Cloudflare 403/520 (Noisy Pixel)
+- Tier-2 fallback: curl_cffi (Chrome/Safari TLS fingerprint + HTTP/2)
 - Tier-3 fallback: Headless Playwright Chromium for AWS WAF JS challenges (QooApp HTTP 202)
-- Generates a twice-daily (06:40 & 20:40 CST) cross-category AI Digest RSS across 31 cloud-accessible sources
-  (衛福部食藥署 - 本署新聞 is kept as a direct local feed in Feeder only)
+- Local cache + remote fallback XML retention to prevent empty feeds during transient source outages
+- Generates a twice-daily (06:40 & 20:40 CST) cross-category AI Digest RSS across 30 sources
 - Supports CLEAR_DIGESTS=true via manual workflow_dispatch to reset archived digests without wiping translation cache
 - Publishes static XML feeds and a status dashboard to ./public for GitHub Pages
 """
@@ -70,6 +70,7 @@ PUBLIC_DIR = Path("public")
 FEEDS_DIR = PUBLIC_DIR / "feeds"
 STATE_DIR = PUBLIC_DIR / "state"
 CACHE_DIR = Path("cache")
+CACHE_FEEDS_DIR = CACHE_DIR / "feeds"
 
 FETCH_WORKERS = 8
 FETCH_CONNECT_TIMEOUT = 6
@@ -111,7 +112,7 @@ GAMBLING_BLOCK_RE = re.compile(
 
 INVALID_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
-# 31 cloud-accessible feeds (FDA kept direct-only in Feeder due to overseas datacenter IP block)
+# Final 30-feed lineup (12 EN/JA translate + 1 ZH-CN s2twp + 17 ZH-TW digest)
 FEEDS: List[Dict[str, Any]] = [
     # 1. 科技與系統避雷
     {"category": "1. 科技與系統避雷", "name": "Ars Technica", "slug": "ars_technica", "lang": "en", "mode": "translate", "url": "https://feeds.arstechnica.com/arstechnica/index"},
@@ -143,7 +144,6 @@ FEEDS: List[Dict[str, Any]] = [
     {"category": "4. 動畫與遊戲", "name": "AUTOMATON WEST", "slug": "automaton_west", "lang": "en", "mode": "translate", "url": "https://automaton-media.com/en/feed/"},
     {"category": "4. 動畫與遊戲", "name": "Fuwanovel", "slug": "fuwanovel", "lang": "en", "mode": "translate", "url": "https://fuwanovel.moe/feed/"},
     {"category": "4. 動畫與遊戲", "name": "BugBug.NEWS", "slug": "bugbug_news", "lang": "ja", "mode": "translate", "url": "https://www.bugbug.news/feed/"},
-    {"category": "4. 動畫與遊戲", "name": "Noisy Pixel", "slug": "noisy_pixel", "lang": "en", "mode": "translate", "url": "https://noisypixel.net/feed/"},
     {"category": "4. 動畫與遊戲", "name": "日刊電電", "slug": "denden", "lang": "zh-tw", "mode": "digest", "url": "https://www.toy-people.com/rss_denden.php"},
     {"category": "4. 動畫與遊戲", "name": "巴哈姆特 GNN 新聞網", "slug": "gnn", "lang": "zh-tw", "mode": "digest", "filter_gambling": True, "url": "https://gnn.gamer.com.tw/rss_utf8.xml"},
 
@@ -265,11 +265,21 @@ def save_json_state(filename: str, data: Any) -> None:
     (STATE_DIR / filename).write_text(payload, encoding="utf-8")
 
 
-def fetch_remote_fallback_xml(slug: str) -> Optional[str]:
+def load_fallback_xml(slug: str) -> Optional[str]:
+    """Restores last known good XML from local Actions cache first, then live GitHub Pages."""
+    local_xml = CACHE_FEEDS_DIR / f"{slug}.xml"
+    if local_xml.exists():
+        try:
+            text = local_xml.read_text(encoding="utf-8")
+            if "<rss" in text and "<item>" in text:
+                return text
+        except Exception:
+            pass
+
     remote_url = f"{BASE_URL}/feeds/{slug}.xml"
     try:
         r = requests.get(remote_url, headers=HEADERS, timeout=(5, 8))
-        if r.status_code == 200 and "<rss" in r.text:
+        if r.status_code == 200 and "<rss" in r.text and "<item>" in r.text:
             return r.text
     except Exception:
         pass
@@ -1013,7 +1023,7 @@ def build_digest_rss_xml(digests: List[Dict[str, Any]]) -> str:
         "    <title>AI 每日重點總報（早晚雙報）</title>",
         f"    <link>{xml_escape(BASE_URL + '/')}</link>",
         f'    <atom:link href="{xml_escape(self_url)}" rel="self" type="application/rss+xml" />',
-        "    <description>每日 06:40 與 20:40（台灣時間）自動彙整 31 條精選來源的跨分類事實總報。</description>",
+        "    <description>每日 06:40 與 20:40（台灣時間）自動彙整 30 條精選來源的跨分類事實總報。</description>",
         f"    <lastBuildDate>{format_rfc2822(dt.datetime.now(dt.timezone.utc))}</lastBuildDate>",
     ]
 
@@ -1115,7 +1125,7 @@ def build_index_html(
     {failed_digest_html}
     {abort_note}
   </div>
-  <h2>鏡像翻譯來源（14 條）</h2>
+  <h2>鏡像翻譯來源（{len(mirror_status)} 條）</h2>
   <div class="card">
     <table>
       <thead><tr><th>分類</th><th>來源</th><th>模式</th><th>狀態</th><th>RSS 網址</th></tr></thead>
@@ -1145,6 +1155,7 @@ def main() -> int:
     FEEDS_DIR.mkdir(parents=True, exist_ok=True)
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    CACHE_FEEDS_DIR.mkdir(parents=True, exist_ok=True)
 
     trans_cache: Dict[str, Dict[str, Any]] = load_json_state("translations.json", {})
     if clear_digests:
@@ -1217,13 +1228,14 @@ def main() -> int:
     if pending_trans:
         translate_titles_batch(pending_trans, trans_cache)
 
-    # 3. Write 14 mirrored XML files
+    # 3. Write 13 mirrored XML files (with local cache backup)
     mirror_status: List[Dict[str, Any]] = []
     for cfg in FEEDS:
         if cfg["mode"] not in ("translate", "s2twp"):
             continue
         slug = cfg["slug"]
         out_path = FEEDS_DIR / f"{slug}.xml"
+        cache_xml_path = CACHE_FEEDS_DIR / f"{slug}.xml"
         parsed = parsed_feeds.get(slug)
 
         if parsed:
@@ -1237,6 +1249,7 @@ def main() -> int:
 
             xml_text, total_items, trans_items = build_mirror_rss_xml(cfg, parsed, tmap)
             out_path.write_text(xml_text, encoding="utf-8")
+            cache_xml_path.write_text(xml_text, encoding="utf-8")
             mirror_status.append({
                 "category": cfg["category"],
                 "name": cfg["name"],
@@ -1249,9 +1262,10 @@ def main() -> int:
                 "note": fetch_notes.get(slug, "OK"),
             })
         else:
-            fallback_xml = fetch_remote_fallback_xml(slug)
+            fallback_xml = load_fallback_xml(slug)
             if fallback_xml:
                 out_path.write_text(fallback_xml, encoding="utf-8")
+                cache_xml_path.write_text(fallback_xml, encoding="utf-8")
             else:
                 out_path.write_text(build_empty_placeholder_xml(cfg), encoding="utf-8")
             mirror_status.append({
