@@ -1,0 +1,72 @@
+name: Build and Deploy RSS Feeds
+
+on:
+  schedule:
+    # 台灣時間 (UTC+8)：06:40(早報)、09:40、12:40、15:40、18:40、20:40(晚報)、00:40、03:40
+    - cron: '40 1,4,7,10,12,16,19,22 * * *'
+  workflow_dispatch:
+    inputs:
+      force_digest:
+        description: '手動執行時強制產出一篇即時重點總報'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Restore RSS state cache
+        uses: actions/cache@v4
+        with:
+          path: cache
+          key: rss-state-${{ github.run_id }}
+          restore-keys: |
+            rss-state-
+
+      - name: Build mirrored RSS feeds and Daily Digest
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PAGES_BASE_URL: "https://cxcross5320.github.io/feeder-rss"
+          FORCE_DIGEST: ${{ inputs.force_digest || 'false' }}
+        run: python build_rss.py
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: './public'
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
