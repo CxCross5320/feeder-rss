@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-Feeder RSS Automation Pipeline (v5.1 - Final 31-Feed Production Build)
+Feeder RSS Automation Pipeline (v5.2 - Final 31-Feed Build + Manual Clear Digests Toggle)
 - Mirrors 13 EN/JA feeds with Traditional Chinese (Taiwan) title translation via Gemini API
 - Mirrors 1 ZH-CN feed (藍點網) with OpenCC (s2twp) conversion (no AI quota used)
 - Tier-2 fallback: curl_cffi (Chrome/Safari TLS fingerprint + HTTP/2) for Cloudflare 403/520 (Noisy Pixel)
 - Tier-3 fallback: Headless Playwright Chromium for AWS WAF JS challenges (QooApp HTTP 202)
 - Generates a twice-daily (06:40 & 20:40 CST) cross-category AI Digest RSS across 31 cloud-accessible sources
   (衛福部食藥署 - 本署新聞 is kept as a direct local feed in Feeder only)
+- Supports CLEAR_DIGESTS=true via manual workflow_dispatch to reset archived digests without wiping translation cache
 - Publishes static XML feeds and a status dashboard to ./public for GitHub Pages
 """
 
@@ -900,13 +901,21 @@ def build_mirror_rss_xml(
 # Twice-Daily AI Digest Generator (06:40 & 20:40 CST)
 # =============================================================================
 
-def decide_digest_slot(now_tw: dt.datetime, existing_ids: set) -> Optional[Tuple[str, str]]:
+def decide_digest_slot(
+    now_tw: dt.datetime,
+    existing_ids: set,
+    clear_digests: bool = False,
+) -> Optional[Tuple[str, str]]:
     force = os.environ.get("FORCE_DIGEST", "false").lower() == "true"
     date_str = now_tw.strftime("%Y-%m-%d")
 
     if force:
         stamp = now_tw.strftime("%Y-%m-%d-%H%M")
         return (f"digest-manual-{stamp}", f"{date_str} 測試總報（{now_tw.strftime('%H:%M')}）")
+
+    # When manually clearing digests without force_digest, leave archive empty even during digest windows
+    if clear_digests:
+        return None
 
     # Morning window: 06:30 ~ 09:20 CST
     if (now_tw.hour == 6 and now_tw.minute >= 30) or now_tw.hour in (7, 8) or (now_tw.hour == 9 and now_tw.minute <= 20):
@@ -1125,9 +1134,12 @@ def build_index_html(
 def main() -> int:
     now_utc = dt.datetime.now(dt.timezone.utc)
     now_tw = now_utc.astimezone(TZ_TW)
+    clear_digests = os.environ.get("CLEAR_DIGESTS", "false").lower() == "true"
+
     log(
         f"[START] RSS pipeline started at {now_tw.strftime('%Y-%m-%d %H:%M:%S CST')} "
-        f"(curl_cffi={'ON' if curl_requests else 'OFF'}, playwright={'ON' if sync_playwright else 'OFF'})"
+        f"(curl_cffi={'ON' if curl_requests else 'OFF'}, playwright={'ON' if sync_playwright else 'OFF'}, "
+        f"clear_digests={clear_digests})"
     )
 
     FEEDS_DIR.mkdir(parents=True, exist_ok=True)
@@ -1135,10 +1147,15 @@ def main() -> int:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
     trans_cache: Dict[str, Dict[str, Any]] = load_json_state("translations.json", {})
-    digests: List[Dict[str, Any]] = load_json_state("digests.json", [])
+    if clear_digests:
+        log("[DIGEST] CLEAR_DIGESTS=true -> resetting archived digests to empty list.")
+        digests: List[Dict[str, Any]] = []
+    else:
+        digests = load_json_state("digests.json", [])
+
     existing_digest_ids = {d["id"] for d in digests if isinstance(d, dict) and "id" in d}
 
-    digest_slot = decide_digest_slot(now_tw, existing_digest_ids)
+    digest_slot = decide_digest_slot(now_tw, existing_digest_ids, clear_digests=clear_digests)
     need_digest = digest_slot is not None
     log(f"[CONFIG] need_digest={need_digest} slot={digest_slot}")
 
