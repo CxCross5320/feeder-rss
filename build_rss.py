@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Feeder RSS Automation Pipeline
+Feeder RSS Automation Pipeline (v2 - Parallel Fetch, Live Logs, Time-Budget Safe)
 - Mirrors 13 EN/JA feeds with Traditional Chinese (Taiwan) title translation via Gemini API
 - Mirrors 1 ZH-CN feed (藍點網) with OpenCC (s2twp) conversion (no AI quota used)
 - Generates a twice-daily (06:40 & 20:40 CST) cross-category AI Digest RSS
@@ -8,6 +8,7 @@ Feeder RSS Automation Pipeline
 """
 
 import calendar
+import concurrent.futures
 import datetime as dt
 import email.utils
 import hashlib
@@ -26,11 +27,21 @@ import feedparser
 import requests
 from opencc import OpenCC
 
+# Force line-buffered real-time logs in GitHub Actions
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+    sys.stderr.reconfigure(line_buffering=True)
+except Exception:
+    pass
+
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 # =============================================================================
 # Configuration
 # =============================================================================
+
+START_MONO = time.monotonic()
+TIME_BUDGET_SECONDS = 260  # Hard safety budget (~4m20s) before saving & deploying
 
 TZ_TW = dt.timezone(dt.timedelta(hours=8))
 BASE_URL = os.environ.get("PAGES_BASE_URL", "https://cxcross5320.github.io/feeder-rss").rstrip("/")
@@ -43,11 +54,19 @@ FEEDS_DIR = PUBLIC_DIR / "feeds"
 STATE_DIR = PUBLIC_DIR / "state"
 CACHE_DIR = Path("cache")
 
+FETCH_WORKERS = 8
+FETCH_CONNECT_TIMEOUT = 8
+FETCH_READ_TIMEOUT = 12
+FETCH_HARD_DEADLINE = 18  # Wall-clock cap per feed (guards against drip responses)
+FETCH_MAX_BYTES = 5 * 1024 * 1024  # 5 MB safety cap
+
 MAX_ITEMS_PER_MIRROR = 25
-TRANSLATION_BATCH_SIZE = 45
+TRANSLATION_BATCH_SIZE = 50
 MAX_DIGEST_ARCHIVE = 40
 TRANSLATION_TTL_DAYS = 60
 DIGEST_LOOKBACK_HOURS = 15
+DIGEST_MAX_PER_CATEGORY = 28
+DIGEST_MAX_UNDATED_PER_SOURCE = 5
 
 HEADERS = {
     "User-Agent": (
@@ -58,7 +77,6 @@ HEADERS = {
     "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
 }
 
-# Same gambling blocklist used in Feeder for GNN / 4Gamers
 GAMBLING_BLOCK_RE = re.compile(
     r"(?i)(?:娛樂城|博[弈奕](?:遊戲|手遊|類|平台)|線上博[弈奕]|休閒博[弈奕]|"
     r"老虎機|吃角子|角子機|拉霸機|捕魚機|捕魚達人|捕魚大|捕魚遊戲|水果盤|"
@@ -70,10 +88,6 @@ GAMBLING_BLOCK_RE = re.compile(
 INVALID_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 # Complete v12 32-feed lineup
-# mode:
-#   - "translate": mirror XML + Gemini EN/JA -> zh-TW title ("繁中｜原文")
-#   - "s2twp":     mirror XML + OpenCC Simplified -> Traditional Taiwan
-#   - "digest":    direct zh-TW feed (not mirrored; only read for Daily Digest)
 FEEDS: List[Dict[str, Any]] = [
     # 1. 科技與系統避雷
     {"category": "1. 科技與系統避雷", "name": "Ars Technica", "slug": "ars_technica", "lang": "en", "mode": "translate", "url": "https://feeds.arstechnica.com/arstechnica/index"},
@@ -122,10 +136,23 @@ FEEDS: List[Dict[str, Any]] = [
 
 CC_S2TWP = OpenCC("s2twp")
 
+# Runtime flags for Gemini client
+_GEMINI_ABORT_REASON: Optional[str] = None
+_SUPPORT_REASONING_EFFORT: bool = True
+
 
 # =============================================================================
 # Helpers
 # =============================================================================
+
+def log(msg: str) -> None:
+    elapsed = time.monotonic() - START_MONO
+    print(f"[{elapsed:6.1f}s] {msg}", flush=True)
+
+
+def time_remaining() -> float:
+    return TIME_BUDGET_SECONDS - (time.monotonic() - START_MONO)
+
 
 def clean_xml_text(text: str) -> str:
     if not text:
@@ -187,20 +214,22 @@ def load_json_state(filename: str, default: Any) -> Any:
     local_path = CACHE_DIR / filename
     if local_path.exists():
         try:
-            return json.loads(local_path.read_text(encoding="utf-8"))
+            data = json.loads(local_path.read_text(encoding="utf-8"))
+            log(f"[CACHE] Loaded local {filename} ({len(data)} records)")
+            return data
         except Exception as exc:
-            print(f"[WARN] Failed reading local cache {local_path}: {exc}")
+            log(f"[WARN] Failed reading local cache {local_path}: {exc}")
 
-    # Fallback: restore from previously deployed GitHub Pages state
     remote_url = f"{BASE_URL}/state/{filename}"
     try:
-        r = requests.get(remote_url, headers=HEADERS, timeout=15)
+        r = requests.get(remote_url, headers=HEADERS, timeout=(5, 8))
         if r.status_code == 200:
             data = r.json()
-            print(f"[INFO] Restored {filename} from live GitHub Pages state.")
+            log(f"[CACHE] Restored {filename} from live GitHub Pages ({len(data)} records)")
             return data
     except Exception:
         pass
+    log(f"[CACHE] Starting fresh for {filename}")
     return default
 
 
@@ -215,7 +244,7 @@ def save_json_state(filename: str, data: Any) -> None:
 def fetch_remote_fallback_xml(slug: str) -> Optional[str]:
     remote_url = f"{BASE_URL}/feeds/{slug}.xml"
     try:
-        r = requests.get(remote_url, headers=HEADERS, timeout=15)
+        r = requests.get(remote_url, headers=HEADERS, timeout=(5, 8))
         if r.status_code == 200 and "<rss" in r.text:
             return r.text
     except Exception:
@@ -223,32 +252,59 @@ def fetch_remote_fallback_xml(slug: str) -> Optional[str]:
     return None
 
 
-def fetch_feed(url: str) -> Optional[feedparser.FeedParserDict]:
-    try:
-        resp = requests.get(url, headers=HEADERS, timeout=25)
+def _download_with_deadline(url: str, verify_ssl: bool = True) -> bytes:
+    deadline = time.monotonic() + FETCH_HARD_DEADLINE
+    with requests.get(
+        url,
+        headers=HEADERS,
+        timeout=(FETCH_CONNECT_TIMEOUT, FETCH_READ_TIMEOUT),
+        stream=True,
+        verify=verify_ssl,
+    ) as resp:
         resp.raise_for_status()
-        content = resp.content
-    except requests.exceptions.SSLError:
+        chunks = []
+        total = 0
+        for chunk in resp.iter_content(chunk_size=32768):
+            if chunk:
+                chunks.append(chunk)
+                total += len(chunk)
+                if total > FETCH_MAX_BYTES:
+                    raise ValueError(f"Response exceeded {FETCH_MAX_BYTES} bytes")
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"Hard deadline ({FETCH_HARD_DEADLINE}s) exceeded")
+        return b"".join(chunks)
+
+
+def fetch_feed(cfg: Dict[str, Any]) -> Tuple[str, Optional[feedparser.FeedParserDict], str]:
+    """Returns (slug, parsed_or_none, status_note)."""
+    slug = cfg["slug"]
+    url = cfg["url"]
+    name = cfg["name"]
+    t0 = time.monotonic()
+
+    try:
         try:
-            resp = requests.get(url, headers=HEADERS, timeout=25, verify=False)
-            resp.raise_for_status()
-            content = resp.content
-        except Exception as exc:
-            print(f"[WARN] Fetch failed (SSL fallback) {url}: {exc}")
-            return None
+            content = _download_with_deadline(url, verify_ssl=True)
+        except requests.exceptions.SSLError:
+            content = _download_with_deadline(url, verify_ssl=False)
     except Exception as exc:
-        print(f"[WARN] Fetch failed {url}: {exc}")
-        return None
+        dt_s = time.monotonic() - t0
+        err = f"{type(exc).__name__}: {str(exc)[:100]}"
+        log(f"[FEED] FAIL ({dt_s:4.1f}s) {name} -> {err}")
+        return (slug, None, err)
 
     parsed = feedparser.parse(content)
+    dt_s = time.monotonic() - t0
     if not parsed.entries:
-        print(f"[WARN] Parsed 0 entries from {url}")
-        return None
-    return parsed
+        log(f"[FEED] EMPTY ({dt_s:4.1f}s) {name} (0 entries)")
+        return (slug, None, "0 entries")
+
+    log(f"[FEED] OK   ({dt_s:4.1f}s, {len(parsed.entries):3d} items) {name}")
+    return (slug, parsed, "OK")
 
 
 # =============================================================================
-# Gemini OpenAI-Compatible Client
+# Gemini OpenAI-Compatible Client (Fast, Observable, Fail-Fast on Quota)
 # =============================================================================
 
 def call_gemini(
@@ -256,9 +312,22 @@ def call_gemini(
     user_prompt: str,
     temperature: float = 0.2,
     max_tokens: int = 8192,
+    disable_thinking: bool = False,
+    read_timeout: int = 50,
+    tag: str = "gemini",
 ) -> Optional[str]:
+    global _GEMINI_ABORT_REASON, _SUPPORT_REASONING_EFFORT
+
+    if _GEMINI_ABORT_REASON:
+        log(f"[GEMINI:{tag}] Skipped (prior abort: {_GEMINI_ABORT_REASON})")
+        return None
     if not GEMINI_API_KEY:
-        print("[ERROR] GEMINI_API_KEY is missing!")
+        _GEMINI_ABORT_REASON = "GEMINI_API_KEY is missing"
+        log(f"[ERROR] {_GEMINI_ABORT_REASON}")
+        return None
+    if time_remaining() < 25:
+        _GEMINI_ABORT_REASON = "Time budget nearly exhausted"
+        log(f"[WARN] {_GEMINI_ABORT_REASON}; stopping API calls to save progress.")
         return None
 
     headers = {
@@ -267,48 +336,87 @@ def call_gemini(
     }
 
     for model in GEMINI_MODELS:
-        payload = {
-            "model": model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-        }
-        for attempt in range(3):
+        use_reasoning = disable_thinking and _SUPPORT_REASONING_EFFORT
+        attempts = 2
+        attempt = 0
+        while attempt < attempts:
+            attempt += 1
+            payload: Dict[str, Any] = {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            }
+            if use_reasoning:
+                payload["reasoning_effort"] = "none"
+
+            t0 = time.monotonic()
             try:
                 resp = requests.post(
                     GEMINI_ENDPOINT,
                     headers=headers,
                     json=payload,
-                    timeout=90,
+                    timeout=(10, read_timeout),
                 )
+                dt_s = time.monotonic() - t0
                 if resp.status_code == 200:
                     data = resp.json()
-                    content = data["choices"][0]["message"]["content"]
+                    content = (data.get("choices") or [{}])[0].get("message", {}).get("content", "")
                     if content:
+                        log(f"[GEMINI:{tag}] OK ({dt_s:.1f}s, {len(content)} chars, model={model})")
                         return content.strip()
-                elif resp.status_code == 429:
-                    wait = 15 * (attempt + 1)
-                    print(f"[WARN] Gemini {model} rate-limited (429), retrying in {wait}s...")
-                    time.sleep(wait)
-                    continue
-                elif resp.status_code in (500, 502, 503, 504):
-                    wait = 5 * (attempt + 1)
-                    print(f"[WARN] Gemini {model} HTTP {resp.status_code}, retrying in {wait}s...")
-                    time.sleep(wait)
-                    continue
-                elif resp.status_code in (400, 404):
-                    print(f"[WARN] Gemini {model} HTTP {resp.status_code}: {resp.text[:200]}")
-                    break  # try fallback model
-                else:
-                    print(f"[ERROR] Gemini {model} HTTP {resp.status_code}: {resp.text[:200]}")
+                    log(f"[GEMINI:{tag}] Empty content ({dt_s:.1f}s, model={model})")
                     return None
+
+                snippet = resp.text[:240].replace("\n", " ")
+                log(f"[GEMINI:{tag}] HTTP {resp.status_code} ({dt_s:.1f}s, model={model}): {snippet}")
+
+                if resp.status_code in (401, 403):
+                    _GEMINI_ABORT_REASON = f"Auth/Permission error HTTP {resp.status_code}"
+                    return None
+
+                if resp.status_code == 400 and use_reasoning:
+                    # Endpoint/model may reject reasoning_effort; retry immediately without it
+                    log(f"[GEMINI:{tag}] Retrying without reasoning_effort parameter...")
+                    _SUPPORT_REASONING_EFFORT = False
+                    use_reasoning = False
+                    attempt -= 1
+                    continue
+
+                if resp.status_code in (400, 404):
+                    break  # Try next fallback model
+
+                if resp.status_code == 429:
+                    low = snippet.lower()
+                    if any(k in low for k in ("perday", "per_day", "daily", "quota exceeded")):
+                        _GEMINI_ABORT_REASON = "Daily quota exhausted (429)"
+                        return None
+                    if attempt < attempts and time_remaining() > 35:
+                        wait_s = 12
+                        log(f"[GEMINI:{tag}] Rate-limited (429), sleeping {wait_s}s then retrying once...")
+                        time.sleep(wait_s)
+                        continue
+                    # Do not spin forever across fallback models on 429
+                    _GEMINI_ABORT_REASON = "Persistent rate limit (429)"
+                    return None
+
+                if resp.status_code in (500, 502, 503, 504):
+                    if attempt < attempts and time_remaining() > 35:
+                        time.sleep(5)
+                        continue
+                    break
+
+                return None
             except Exception as exc:
-                wait = 4 * (attempt + 1)
-                print(f"[WARN] Gemini request error ({exc}), retrying in {wait}s...")
-                time.sleep(wait)
+                dt_s = time.monotonic() - t0
+                log(f"[GEMINI:{tag}] Request error ({dt_s:.1f}s, model={model}): {type(exc).__name__}: {str(exc)[:120]}")
+                if attempt < attempts and time_remaining() > 35:
+                    time.sleep(3)
+                    continue
+                break
     return None
 
 
@@ -337,10 +445,6 @@ def translate_titles_batch(
     pending: List[Tuple[str, str, str]],
     cache: Dict[str, Dict[str, Any]],
 ) -> None:
-    """
-    pending: list of (cache_key, lang, orig_title)
-    Translates in batches and updates `cache` in-place.
-    """
     if not pending:
         return
 
@@ -354,11 +458,26 @@ def translate_titles_batch(
         "4. 僅回傳合法的 JSON 物件，鍵為輸入編號字串（如 \"0\", \"1\"），值為翻譯後的繁體中文標題，不要附加任何說明文字。"
     )
 
-    for i in range(0, len(pending), TRANSLATION_BATCH_SIZE):
+    total_batches = (len(pending) + TRANSLATION_BATCH_SIZE - 1) // TRANSLATION_BATCH_SIZE
+    log(f"[TRANS] Translating {len(pending)} new titles in {total_batches} batch(es) (batch_size={TRANSLATION_BATCH_SIZE})")
+
+    for b_idx, i in enumerate(range(0, len(pending), TRANSLATION_BATCH_SIZE), start=1):
+        if _GEMINI_ABORT_REASON or time_remaining() < 30:
+            log(f"[TRANS] Stopping early at batch {b_idx}/{total_batches} (remaining time: {time_remaining():.0f}s)")
+            break
+
         chunk = pending[i : i + TRANSLATION_BATCH_SIZE]
         req_obj = {str(idx): orig_title for idx, (_, _, orig_title) in enumerate(chunk)}
         user_prompt = json.dumps(req_obj, ensure_ascii=False)
-        raw = call_gemini(sys_prompt, user_prompt, temperature=0.1, max_tokens=8192)
+        raw = call_gemini(
+            sys_prompt,
+            user_prompt,
+            temperature=0.1,
+            max_tokens=8192,
+            disable_thinking=True,
+            read_timeout=45,
+            tag=f"batch-{b_idx}/{total_batches}",
+        )
         parsed = extract_json_object(raw or "")
         if parsed:
             ok_count = 0
@@ -371,11 +490,12 @@ def translate_titles_batch(
                         "ts": now_iso,
                     }
                     ok_count += 1
-            print(f"[INFO] Translation batch {i // TRANSLATION_BATCH_SIZE + 1}: {ok_count}/{len(chunk)} ok.")
+            log(f"[TRANS] Batch {b_idx}/{total_batches}: {ok_count}/{len(chunk)} titles translated")
         else:
-            print(f"[WARN] Translation batch {i // TRANSLATION_BATCH_SIZE + 1} failed to parse JSON.")
-        if i + TRANSLATION_BATCH_SIZE < len(pending):
-            time.sleep(4)
+            log(f"[WARN] Batch {b_idx}/{total_batches}: failed to parse JSON response")
+
+        if i + TRANSLATION_BATCH_SIZE < len(pending) and not _GEMINI_ABORT_REASON:
+            time.sleep(3)
 
 
 def prune_translation_cache(cache: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
@@ -394,14 +514,32 @@ def prune_translation_cache(cache: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[
 
 
 # =============================================================================
-# RSS 2.0 XML Serializer (Preserves Content, Links, GUIDs & Thumbnails)
+# RSS 2.0 XML Serializer
 # =============================================================================
+
+def build_empty_placeholder_xml(feed_cfg: Dict[str, Any]) -> str:
+    self_url = f"{BASE_URL}/feeds/{feed_cfg['slug']}.xml"
+    return "\n".join([
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">',
+        "  <channel>",
+        f"    <title>{xml_escape(clean_xml_text(feed_cfg['name']))}</title>",
+        f"    <link>{xml_escape(clean_xml_text(feed_cfg['url']))}</link>",
+        f'    <atom:link href="{xml_escape(self_url)}" rel="self" type="application/rss+xml" />',
+        "    <description>Temporarily unavailable; waiting for next successful fetch.</description>",
+        f"    <lastBuildDate>{format_rfc2822(dt.datetime.now(dt.timezone.utc))}</lastBuildDate>",
+        "  </channel>",
+        "</rss>",
+        "",
+    ])
+
 
 def build_mirror_rss_xml(
     feed_cfg: Dict[str, Any],
     parsed: feedparser.FeedParserDict,
     title_map: Dict[str, str],
-) -> str:
+) -> Tuple[str, int, int]:
+    """Returns (xml_text, total_items, translated_items)."""
     channel_title = feed_cfg["name"]
     channel_link = parsed.feed.get("link") or feed_cfg["url"]
     channel_desc = parsed.feed.get("subtitle") or parsed.feed.get("description") or channel_title
@@ -436,10 +574,14 @@ def build_mirror_rss_xml(
             "    </image>",
         ])
 
+    total_items = 0
+    translated_items = 0
+
     for entry in parsed.entries[:MAX_ITEMS_PER_MIRROR]:
         orig_title = html.unescape((entry.get("title") or "").strip())
         if not orig_title:
             continue
+        total_items += 1
         link = (entry.get("link") or "").strip()
         guid = (entry.get("id") or link or orig_title).strip()
         pub_dt = parse_entry_dt(entry)
@@ -447,9 +589,14 @@ def build_mirror_rss_xml(
 
         if is_s2twp:
             final_title = CC_S2TWP.convert(orig_title)
+            translated_items += 1
         else:
             zh = title_map.get(orig_title)
-            final_title = f"{zh}｜{orig_title}" if zh else orig_title
+            if zh:
+                final_title = f"{zh}｜{orig_title}"
+                translated_items += 1
+            else:
+                final_title = orig_title
 
         summary_html = entry.get("summary") or entry.get("description") or ""
         content_html = ""
@@ -476,7 +623,6 @@ def build_mirror_rss_xml(
         if content_html:
             lines.append(f"      <content:encoded>{wrap_cdata(content_html)}</content:encoded>")
 
-        # Preserve thumbnails / enclosures for Feeder list view
         added_media = set()
         for thumb in entry.get("media_thumbnail") or []:
             u = thumb.get("url")
@@ -506,7 +652,7 @@ def build_mirror_rss_xml(
         lines.append("    </item>")
 
     lines.extend(["  </channel>", "</rss>", ""])
-    return "\n".join(lines)
+    return ("\n".join(lines), total_items, translated_items)
 
 
 # =============================================================================
@@ -514,10 +660,6 @@ def build_mirror_rss_xml(
 # =============================================================================
 
 def decide_digest_slot(now_tw: dt.datetime, existing_ids: set) -> Optional[Tuple[str, str]]:
-    """
-    Returns (digest_id, slot_label) if a digest should be generated now, else None.
-    Supports FORCE_DIGEST=true for manual testing via workflow_dispatch.
-    """
     force = os.environ.get("FORCE_DIGEST", "false").lower() == "true"
     date_str = now_tw.strftime("%Y-%m-%d")
 
@@ -525,7 +667,7 @@ def decide_digest_slot(now_tw: dt.datetime, existing_ids: set) -> Optional[Tuple
         stamp = now_tw.strftime("%Y-%m-%d-%H%M")
         return (f"digest-manual-{stamp}", f"{date_str} 測試總報（{now_tw.strftime('%H:%M')}）")
 
-    # Morning window: 06:30 ~ 09:20 CST (resilient to GitHub Actions cron delay)
+    # Morning window: 06:30 ~ 09:20 CST
     if (now_tw.hour == 6 and now_tw.minute >= 30) or now_tw.hour in (7, 8) or (now_tw.hour == 9 and now_tw.minute <= 20):
         did = f"digest-{date_str}-morning"
         if did not in existing_ids:
@@ -540,13 +682,31 @@ def decide_digest_slot(now_tw: dt.datetime, existing_ids: set) -> Optional[Tuple
     return None
 
 
+def round_robin_by_source(items_by_source: List[List[Dict[str, str]]], limit: int) -> List[Dict[str, str]]:
+    """Interleaves articles fairly across all sources in a category so high-volume feeds do not crowd out others."""
+    selected: List[Dict[str, str]] = []
+    idx = 0
+    while len(selected) < limit:
+        added_any = False
+        for bucket in items_by_source:
+            if idx < len(bucket):
+                selected.append(bucket[idx])
+                added_any = True
+                if len(selected) >= limit:
+                    break
+        if not added_any:
+            break
+        idx += 1
+    return selected
+
+
 def generate_digest_html(
     slot_label: str,
     recent_by_cat: Dict[str, List[Dict[str, str]]],
 ) -> Optional[str]:
     total_articles = sum(len(v) for v in recent_by_cat.values())
     if total_articles == 0:
-        print("[WARN] No recent articles available for digest.")
+        log("[WARN] No recent articles available for digest.")
         return None
 
     sections_text = []
@@ -554,7 +714,7 @@ def generate_digest_html(
         if not items:
             continue
         lines = [f"### {cat}"]
-        for item in items[:25]:
+        for item in items:
             snippet = f" — {item['snippet']}" if item.get("snippet") else ""
             lines.append(f"- [{item['source']}] {item['title']} | URL: {item['link']}{snippet}")
         sections_text.append("\n".join(lines))
@@ -574,11 +734,19 @@ def generate_digest_html(
 
     user_prompt = (
         f"總報期別：{slot_label}\n"
-        f"以下是過去 {DIGEST_LOOKBACK_HOURS} 小時內蒐集到的各分類新聞素材：\n\n"
+        f"以下是過去 {DIGEST_LOOKBACK_HOURS} 小時內蒐集到的各分類新聞素材（共 {total_articles} 則）：\n\n"
         + "\n\n".join(sections_text)
     )
 
-    raw = call_gemini(system_prompt, user_prompt, temperature=0.25, max_tokens=6000)
+    raw = call_gemini(
+        system_prompt,
+        user_prompt,
+        temperature=0.25,
+        max_tokens=6000,
+        disable_thinking=True,
+        read_timeout=65,
+        tag="digest",
+    )
     if not raw:
         return None
     cleaned = re.sub(r"^```(?:html)?\s*|\s*```$", "", raw.strip(), flags=re.IGNORECASE)
@@ -627,19 +795,29 @@ def build_index_html(
 ) -> str:
     rows = []
     for st in mirror_status:
-        badge = "OK" if st["ok"] else "FALLBACK"
-        color = "#4ade80" if st["ok"] else "#facc15"
+        if st["ok"]:
+            badge = f"OK（{st['count']} 篇／已譯 {st['translated']}）"
+            color = "#4ade80"
+        elif st["fallback"]:
+            badge = "FALLBACK（沿用舊檔）"
+            color = "#facc15"
+        else:
+            badge = f"FAIL（{html.escape(st.get('note', 'error'))}）"
+            color = "#f87171"
+
         rows.append(
             f"<tr>"
             f"<td>{html.escape(st['category'])}</td>"
             f"<td>{html.escape(st['name'])}</td>"
             f"<td>{html.escape(st['mode'])}</td>"
-            f"<td style='color:{color};font-weight:600'>{badge} ({st['count']})</td>"
+            f"<td style='color:{color};font-weight:600'>{badge}</td>"
             f"<td><a href='feeds/{st['slug']}.xml'>feeds/{st['slug']}.xml</a></td>"
             f"</tr>"
         )
 
     latest_digest_title = html.escape(digests[0]["title"]) if digests else "尚未產出"
+    abort_note = f"<div style='color:#facc15'><strong>API 備註：</strong>{html.escape(_GEMINI_ABORT_REASON)}</div>" if _GEMINI_ABORT_REASON else ""
+
     return f"""<!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
@@ -647,11 +825,11 @@ def build_index_html(
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Feeder RSS 自動化中繼站</title>
   <style>
-    body {{ font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; max-width: 960px; margin: 2rem auto; padding: 0 1rem; line-height: 1.6; }}
+    body {{ font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; max-width: 980px; margin: 2rem auto; padding: 0 1rem; line-height: 1.6; }}
     h1, h2 {{ color: #f8fafc; }}
     a {{ color: #38bdf8; text-decoration: none; }}
     a:hover {{ text-decoration: underline; }}
-    .card {{ background: #1e293b; border-radius: 10px; padding: 1rem 1.25rem; margin-bottom: 1.5rem; }}
+    .card {{ background: #1e293b; border-radius: 10px; padding: 1rem 1.25rem; margin-bottom: 1.5rem; overflow-x: auto; }}
     table {{ width: 100%; border-collapse: collapse; font-size: 0.92rem; }}
     th, td {{ text-align: left; padding: 0.6rem 0.5rem; border-bottom: 1px solid #334155; }}
     th {{ color: #94a3b8; }}
@@ -662,6 +840,7 @@ def build_index_html(
   <div class="card">
     <div><strong>最後更新（台灣時間）：</strong>{now_tw.strftime('%Y-%m-%d %H:%M:%S')}</div>
     <div><strong>每日重點總報：</strong><a href="feeds/daily_digest.xml">feeds/daily_digest.xml</a>（共保留 {len(digests)} 期，最新：{latest_digest_title}）</div>
+    {abort_note}
   </div>
   <h2>鏡像翻譯來源（14 條）</h2>
   <div class="card">
@@ -682,7 +861,7 @@ def build_index_html(
 def main() -> int:
     now_utc = dt.datetime.now(dt.timezone.utc)
     now_tw = now_utc.astimezone(TZ_TW)
-    print(f"[INFO] Starting RSS pipeline at {now_tw.strftime('%Y-%m-%d %H:%M:%S CST')}")
+    log(f"[START] RSS pipeline started at {now_tw.strftime('%Y-%m-%d %H:%M:%S CST')}")
 
     FEEDS_DIR.mkdir(parents=True, exist_ok=True)
     STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -694,19 +873,25 @@ def main() -> int:
 
     digest_slot = decide_digest_slot(now_tw, existing_digest_ids)
     need_digest = digest_slot is not None
-    print(f"[INFO] Digest run needed: {need_digest} ({digest_slot})")
+    log(f"[CONFIG] need_digest={need_digest} slot={digest_slot}")
 
-    # 1. Fetch needed feeds
+    # 1. Parallel fetch of needed feeds
+    target_feeds = [cfg for cfg in FEEDS if need_digest or cfg["mode"] != "digest"]
+    log(f"[FETCH] Fetching {len(target_feeds)} feeds in parallel (workers={FETCH_WORKERS})...")
+
     parsed_feeds: Dict[str, feedparser.FeedParserDict] = {}
-    for cfg in FEEDS:
-        # On non-digest runs, skip pure zh-TW digest-only feeds to keep runs fast
-        if cfg["mode"] == "digest" and not need_digest:
-            continue
-        parsed = fetch_feed(cfg["url"])
-        if parsed:
-            parsed_feeds[cfg["slug"]] = parsed
+    fetch_notes: Dict[str, str] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=FETCH_WORKERS) as pool:
+        future_map = {pool.submit(fetch_feed, cfg): cfg["slug"] for cfg in target_feeds}
+        for fut in concurrent.futures.as_completed(future_map):
+            slug, parsed, note = fut.result()
+            fetch_notes[slug] = note
+            if parsed:
+                parsed_feeds[slug] = parsed
 
-    # 2. Collect untranslated EN/JA titles across all mirrored feeds
+    log(f"[FETCH] Done: {len(parsed_feeds)}/{len(target_feeds)} feeds succeeded.")
+
+    # 2. Collect untranslated EN/JA titles across mirrored feeds
     pending_trans: List[Tuple[str, str, str]] = []
     seen_keys = set()
     for cfg in FEEDS:
@@ -724,7 +909,7 @@ def main() -> int:
                 pending_trans.append((k, cfg["lang"], orig_title))
                 seen_keys.add(k)
 
-    print(f"[INFO] New foreign titles to translate: {len(pending_trans)}")
+    log(f"[TRANS] Pending untranslated titles: {len(pending_trans)}")
     if pending_trans:
         translate_titles_batch(pending_trans, trans_cache)
 
@@ -746,7 +931,7 @@ def main() -> int:
                     if k in trans_cache and trans_cache[k].get("zh"):
                         tmap[orig] = trans_cache[k]["zh"]
 
-            xml_text = build_mirror_rss_xml(cfg, parsed, tmap)
+            xml_text, total_items, trans_items = build_mirror_rss_xml(cfg, parsed, tmap)
             out_path.write_text(xml_text, encoding="utf-8")
             mirror_status.append({
                 "category": cfg["category"],
@@ -754,34 +939,44 @@ def main() -> int:
                 "slug": slug,
                 "mode": cfg["mode"],
                 "ok": True,
-                "count": min(len(parsed.entries), MAX_ITEMS_PER_MIRROR),
+                "fallback": False,
+                "count": total_items,
+                "translated": trans_items,
+                "note": "OK",
             })
         else:
             fallback_xml = fetch_remote_fallback_xml(slug)
             if fallback_xml:
                 out_path.write_text(fallback_xml, encoding="utf-8")
+            else:
+                out_path.write_text(build_empty_placeholder_xml(cfg), encoding="utf-8")
             mirror_status.append({
                 "category": cfg["category"],
                 "name": cfg["name"],
                 "slug": slug,
                 "mode": cfg["mode"],
                 "ok": False,
+                "fallback": bool(fallback_xml),
                 "count": 0,
+                "translated": 0,
+                "note": fetch_notes.get(slug, "fetch failed"),
             })
 
-    # 4. Generate Twice-Daily AI Digest if due
+    # 4. Generate Twice-Daily AI Digest if due (fair round-robin across sources)
     if need_digest and digest_slot:
         digest_id, slot_label = digest_slot
         cutoff_utc = now_utc - dt.timedelta(hours=DIGEST_LOOKBACK_HOURS)
-        recent_by_cat: Dict[str, List[Dict[str, str]]] = {}
+        cat_buckets: Dict[str, List[List[Dict[str, str]]]] = {}
 
         for cfg in FEEDS:
             cat = cfg["category"]
-            recent_by_cat.setdefault(cat, [])
+            cat_buckets.setdefault(cat, [])
             parsed = parsed_feeds.get(cfg["slug"])
             if not parsed:
                 continue
 
+            source_items: List[Dict[str, str]] = []
+            undated_count = 0
             for entry in parsed.entries[:25]:
                 orig_title = html.unescape((entry.get("title") or "").strip())
                 link = (entry.get("link") or "").strip()
@@ -791,8 +986,13 @@ def main() -> int:
                     continue
 
                 pub_dt = parse_entry_dt(entry)
-                if pub_dt and pub_dt < cutoff_utc:
-                    continue
+                if pub_dt:
+                    if pub_dt < cutoff_utc:
+                        continue
+                else:
+                    undated_count += 1
+                    if undated_count > DIGEST_MAX_UNDATED_PER_SOURCE:
+                        continue
 
                 display_title = orig_title
                 if cfg["mode"] == "s2twp":
@@ -802,16 +1002,28 @@ def main() -> int:
                     if k in trans_cache and trans_cache[k].get("zh"):
                         display_title = f"{trans_cache[k]['zh']} ({orig_title})"
 
-                snippet = strip_html(entry.get("summary") or "")[:140]
+                snippet = strip_html(entry.get("summary") or "")[:130]
                 if cfg["mode"] == "s2twp" and snippet:
                     snippet = CC_S2TWP.convert(snippet)
 
-                recent_by_cat[cat].append({
+                source_items.append({
                     "source": cfg["name"],
                     "title": display_title,
                     "link": link,
                     "snippet": snippet,
                 })
+
+            if source_items:
+                cat_buckets[cat].append(source_items)
+
+        recent_by_cat: Dict[str, List[Dict[str, str]]] = {
+            cat: round_robin_by_source(buckets, DIGEST_MAX_PER_CATEGORY)
+            for cat, buckets in cat_buckets.items()
+        }
+        log(
+            "[DIGEST] Prepared items per category: "
+            + ", ".join(f"{c.split('.')[0]}:{len(v)}" for c, v in recent_by_cat.items())
+        )
 
         digest_html = generate_digest_html(slot_label, recent_by_cat)
         if digest_html:
@@ -822,14 +1034,13 @@ def main() -> int:
                 "html": digest_html,
             })
             digests = digests[:MAX_DIGEST_ARCHIVE]
-            print(f"[INFO] Generated digest: {slot_label}")
+            log(f"[DIGEST] Generated: {slot_label}")
         else:
-            print("[WARN] Digest generation returned empty result.")
+            log("[WARN] Digest generation skipped or returned empty result.")
 
-    # Always write daily_digest.xml and status dashboard
+    # Always write daily_digest.xml, status dashboard, and .nojekyll
     (FEEDS_DIR / "daily_digest.xml").write_text(build_digest_rss_xml(digests), encoding="utf-8")
     (PUBLIC_DIR / "index.html").write_text(build_index_html(now_tw, mirror_status, digests), encoding="utf-8")
-    # Ensure Jekyll does not interfere with static files
     (PUBLIC_DIR / ".nojekyll").write_text("", encoding="utf-8")
 
     # Persist pruned cache & state
@@ -837,7 +1048,7 @@ def main() -> int:
     save_json_state("translations.json", trans_cache)
     save_json_state("digests.json", digests)
 
-    print(f"[INFO] Done. Translation cache entries: {len(trans_cache)}, Digests archived: {len(digests)}")
+    log(f"[DONE] Translation cache: {len(trans_cache)}, Digests archived: {len(digests)}")
     return 0
 
 
