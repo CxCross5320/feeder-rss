@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-Feeder RSS Automation Pipeline (v3 - Gemini 3.5 Flash-Lite, Parallel Fetch, Live Logs)
+Feeder RSS Automation Pipeline (v4 - curl_cffi Anti-Block Fallback + Gemini 3.5 Flash-Lite)
 - Mirrors 13 EN/JA feeds with Traditional Chinese (Taiwan) title translation via Gemini API
 - Mirrors 1 ZH-CN feed (藍點網) with OpenCC (s2twp) conversion (no AI quota used)
-- Generates a twice-daily (06:40 & 20:40 CST) cross-category AI Digest RSS
+- Auto-fallback to curl_cffi (Chrome/Safari TLS fingerprint + HTTP/2) when requests is blocked (403/520/empty)
+- Generates a twice-daily (06:40 & 20:40 CST) cross-category AI Digest RSS across all 32 sources
 - Publishes static XML feeds and a status dashboard to ./public for GitHub Pages
 """
 
@@ -27,6 +28,11 @@ import feedparser
 import requests
 from opencc import OpenCC
 
+try:
+    from curl_cffi import requests as curl_requests
+except ImportError:
+    curl_requests = None
+
 # Force line-buffered real-time logs in GitHub Actions
 try:
     sys.stdout.reconfigure(line_buffering=True)
@@ -48,7 +54,7 @@ BASE_URL = os.environ.get("PAGES_BASE_URL", "https://cxcross5320.github.io/feede
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 
-# Primary: fast, high-quota Flash-Lite (explicitly recommended by API 404 notice); Fallback: Flash Latest
+# Primary: fast, high-quota Flash-Lite; Fallback: Flash Latest
 GEMINI_MODELS = ["models/gemini-3.5-flash-lite", "models/gemini-flash-latest"]
 
 PUBLIC_DIR = Path("public")
@@ -279,6 +285,35 @@ def _download_with_deadline(url: str, verify_ssl: bool = True) -> bytes:
         return b"".join(chunks)
 
 
+def _fetch_via_curl_cffi(url: str) -> Tuple[Optional[feedparser.FeedParserDict], str]:
+    """Fallback fetcher using curl_cffi browser TLS fingerprint & HTTP/2 impersonation."""
+    if curl_requests is None:
+        return (None, "curl_cffi not installed")
+
+    last_err = "unknown error"
+    for profile in ("chrome", "safari"):
+        try:
+            resp = curl_requests.get(
+                url,
+                impersonate=profile,
+                timeout=FETCH_HARD_DEADLINE,
+                allow_redirects=True,
+                headers={"Accept-Language": "en-US,en;q=0.9,zh-TW;q=0.8"},
+            )
+            resp.raise_for_status()
+            content = resp.content
+            if len(content) > FETCH_MAX_BYTES:
+                last_err = f"curl_cffi({profile}): exceeded {FETCH_MAX_BYTES} bytes"
+                continue
+            parsed = feedparser.parse(content)
+            if parsed.entries:
+                return (parsed, f"curl_cffi({profile})")
+            last_err = f"curl_cffi({profile}): HTTP {resp.status_code} but 0 entries"
+        except Exception as exc:
+            last_err = f"curl_cffi({profile}) {type(exc).__name__}: {str(exc)[:90]}"
+    return (None, last_err)
+
+
 def fetch_feed(cfg: Dict[str, Any]) -> Tuple[str, Optional[feedparser.FeedParserDict], str]:
     """Returns (slug, parsed_or_none, status_note)."""
     slug = cfg["slug"]
@@ -286,25 +321,38 @@ def fetch_feed(cfg: Dict[str, Any]) -> Tuple[str, Optional[feedparser.FeedParser
     name = cfg["name"]
     t0 = time.monotonic()
 
+    primary_err: Optional[str] = None
     try:
         try:
             content = _download_with_deadline(url, verify_ssl=True)
         except requests.exceptions.SSLError:
             content = _download_with_deadline(url, verify_ssl=False)
+
+        parsed = feedparser.parse(content)
+        if parsed.entries:
+            dt_s = time.monotonic() - t0
+            log(f"[FEED] OK   ({dt_s:4.1f}s, {len(parsed.entries):3d} items) {name}")
+            return (slug, parsed, "OK")
+        primary_err = "0 entries"
     except Exception as exc:
+        primary_err = f"{type(exc).__name__}: {str(exc)[:100]}"
+
+    # Automatic fallback via curl_cffi browser impersonation (rescues Cloudflare 403/520 & JS challenges)
+    if curl_requests is not None:
+        dt_mid = time.monotonic() - t0
+        log(f"[FEED] RETRY({dt_mid:4.1f}s) {name} -> {primary_err} | trying curl_cffi...")
+        cf_parsed, cf_note = _fetch_via_curl_cffi(url)
         dt_s = time.monotonic() - t0
-        err = f"{type(exc).__name__}: {str(exc)[:100]}"
-        log(f"[FEED] FAIL ({dt_s:4.1f}s) {name} -> {err}")
-        return (slug, None, err)
+        if cf_parsed and cf_parsed.entries:
+            log(f"[FEED] OK   ({dt_s:4.1f}s, {len(cf_parsed.entries):3d} items) {name} [{cf_note}]")
+            return (slug, cf_parsed, cf_note)
+        combined_err = f"{primary_err} | {cf_note}"
+        log(f"[FEED] FAIL ({dt_s:4.1f}s) {name} -> {combined_err}")
+        return (slug, None, combined_err)
 
-    parsed = feedparser.parse(content)
     dt_s = time.monotonic() - t0
-    if not parsed.entries:
-        log(f"[FEED] EMPTY ({dt_s:4.1f}s) {name} (0 entries)")
-        return (slug, None, "0 entries")
-
-    log(f"[FEED] OK   ({dt_s:4.1f}s, {len(parsed.entries):3d} items) {name}")
-    return (slug, parsed, "OK")
+    log(f"[FEED] FAIL ({dt_s:4.1f}s) {name} -> {primary_err}")
+    return (slug, None, primary_err)
 
 
 # =============================================================================
@@ -394,7 +442,6 @@ def call_gemini(
                         log(f"[GEMINI:{tag}] Rate-limited (429), sleeping {wait_s}s before retry...")
                         time.sleep(wait_s)
                         continue
-                    # Move to fallback model on persistent 429
                     break
 
                 if resp.status_code in (500, 502, 503, 504):
@@ -787,17 +834,20 @@ def build_index_html(
     now_tw: dt.datetime,
     mirror_status: List[Dict[str, Any]],
     digests: List[Dict[str, Any]],
+    fetch_summary: Dict[str, Any],
 ) -> str:
     rows = []
     for st in mirror_status:
+        note = st.get("note", "OK")
+        via = f"〔{html.escape(note)}〕" if st["ok"] and note != "OK" else ""
         if st["ok"]:
-            badge = f"OK（{st['count']} 篇／已譯 {st['translated']}）"
+            badge = f"OK（{st['count']} 篇／已譯 {st['translated']}）{via}"
             color = "#4ade80"
         elif st["fallback"]:
-            badge = "FALLBACK（沿用舊檔）"
+            badge = f"FALLBACK（沿用舊檔；{html.escape(note)}）"
             color = "#facc15"
         else:
-            badge = f"FAIL（{html.escape(st.get('note', 'error'))}）"
+            badge = f"FAIL（{html.escape(note)}）"
             color = "#f87171"
 
         rows.append(
@@ -813,6 +863,17 @@ def build_index_html(
     latest_digest_title = html.escape(digests[0]["title"]) if digests else "尚未產出"
     model_info = html.escape(_LAST_USED_MODEL or "本輪未呼叫")
     abort_note = f"<div style='color:#facc15'><strong>API 備註：</strong>{html.escape(_GEMINI_ABORT_REASON)}</div>" if _GEMINI_ABORT_REASON else ""
+
+    fetch_line = f"{fetch_summary['ok']} / {fetch_summary['total']} 成功"
+    if fetch_summary.get("rescued", 0) > 0:
+        fetch_line += f"（含 curl_cffi 救援 {fetch_summary['rescued']} 條）"
+    failed_digest_html = ""
+    if fetch_summary.get("failed_digest_only"):
+        items = "、".join(
+            f"{html.escape(x['name'])}（{html.escape(x['note'])}）"
+            for x in fetch_summary["failed_digest_only"]
+        )
+        failed_digest_html = f"<div style='color:#f87171'><strong>總報直連源抓取失敗：</strong>{items}</div>"
 
     return f"""<!DOCTYPE html>
 <html lang="zh-Hant">
@@ -835,8 +896,10 @@ def build_index_html(
   <h1>Feeder RSS 自動化中繼站</h1>
   <div class="card">
     <div><strong>最後更新（台灣時間）：</strong>{now_tw.strftime('%Y-%m-%d %H:%M:%S')}</div>
+    <div><strong>本次抓稿統計：</strong>{fetch_line}</div>
     <div><strong>本次使用模型：</strong>{model_info}</div>
     <div><strong>每日重點總報：</strong><a href="feeds/daily_digest.xml">feeds/daily_digest.xml</a>（共保留 {len(digests)} 期，最新：{latest_digest_title}）</div>
+    {failed_digest_html}
     {abort_note}
   </div>
   <h2>鏡像翻譯來源（14 條）</h2>
@@ -858,7 +921,7 @@ def build_index_html(
 def main() -> int:
     now_utc = dt.datetime.now(dt.timezone.utc)
     now_tw = now_utc.astimezone(TZ_TW)
-    log(f"[START] RSS pipeline started at {now_tw.strftime('%Y-%m-%d %H:%M:%S CST')}")
+    log(f"[START] RSS pipeline started at {now_tw.strftime('%Y-%m-%d %H:%M:%S CST')} (curl_cffi={'ON' if curl_requests else 'OFF'})")
 
     FEEDS_DIR.mkdir(parents=True, exist_ok=True)
     STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -886,7 +949,19 @@ def main() -> int:
             if parsed:
                 parsed_feeds[slug] = parsed
 
-    log(f"[FETCH] Done: {len(parsed_feeds)}/{len(target_feeds)} feeds succeeded.")
+    rescued_count = sum(1 for slug in parsed_feeds if fetch_notes.get(slug, "").startswith("curl_cffi"))
+    failed_digest_only = [
+        {"name": cfg["name"], "note": fetch_notes.get(cfg["slug"], "fetch failed")}
+        for cfg in target_feeds
+        if cfg["mode"] == "digest" and cfg["slug"] not in parsed_feeds
+    ]
+    fetch_summary = {
+        "ok": len(parsed_feeds),
+        "total": len(target_feeds),
+        "rescued": rescued_count,
+        "failed_digest_only": failed_digest_only,
+    }
+    log(f"[FETCH] Done: {len(parsed_feeds)}/{len(target_feeds)} feeds succeeded (curl_cffi rescued: {rescued_count}).")
 
     # 2. Collect untranslated EN/JA titles across mirrored feeds
     pending_trans: List[Tuple[str, str, str]] = []
@@ -939,7 +1014,7 @@ def main() -> int:
                 "fallback": False,
                 "count": total_items,
                 "translated": trans_items,
-                "note": "OK",
+                "note": fetch_notes.get(slug, "OK"),
             })
         else:
             fallback_xml = fetch_remote_fallback_xml(slug)
@@ -1037,7 +1112,7 @@ def main() -> int:
 
     # Always write daily_digest.xml, status dashboard, and .nojekyll
     (FEEDS_DIR / "daily_digest.xml").write_text(build_digest_rss_xml(digests), encoding="utf-8")
-    (PUBLIC_DIR / "index.html").write_text(build_index_html(now_tw, mirror_status, digests), encoding="utf-8")
+    (PUBLIC_DIR / "index.html").write_text(build_index_html(now_tw, mirror_status, digests, fetch_summary), encoding="utf-8")
     (PUBLIC_DIR / ".nojekyll").write_text("", encoding="utf-8")
 
     # Persist pruned cache & state
