@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Feeder RSS Automation Pipeline (v5.4 - Landian Full-Text s2twp + 30-Feed Production Build)
+Feeder RSS Automation Pipeline (v5.5 - Landian Ad-Banner Filter + Full-Text s2twp + 30-Feed Build)
 - Mirrors 12 EN/JA feeds with Traditional Chinese (Taiwan) title translation via Gemini API
-- Mirrors 1 ZH-CN feed (藍點網) with full-article extraction + OpenCC (s2twp) conversion (zero AI quota used)
+- Mirrors 1 ZH-CN feed (藍點網) with full-article extraction, ad-banner stripping, and OpenCC (s2twp) conversion (zero AI quota used)
 - Tier-2 fallback: curl_cffi (Chrome/Safari TLS fingerprint + HTTP/2)
 - Tier-3 fallback: Headless Playwright Chromium for AWS WAF JS challenges (QooApp HTTP 202)
 - Local cache + remote fallback XML retention to prevent empty feeds during transient source outages
@@ -12,6 +12,7 @@ Feeder RSS Automation Pipeline (v5.4 - Landian Full-Text s2twp + 30-Feed Product
 """
 
 import calendar
+import collections
 import concurrent.futures
 import datetime as dt
 import email.utils
@@ -90,6 +91,7 @@ MAX_DIGEST_ARCHIVE = 40
 TRANSLATION_TTL_DAYS = 60
 FULLTEXT_TTL_DAYS = 21
 FULLTEXT_MAX_CACHE = 80
+FULLTEXT_SCHEMA_VERSION = 2  # Bump to auto-refresh cached fulltext with ad-banner stripping
 DIGEST_LOOKBACK_HOURS = 15
 DIGEST_MAX_PER_CATEGORY = 28
 DIGEST_MAX_UNDATED_PER_SOURCE = 5
@@ -301,7 +303,7 @@ def load_fallback_xml(slug: str) -> Optional[str]:
 
 
 # =============================================================================
-# Full-Text HTML Extractor for s2twp feeds (e.g. 藍點網) - Zero AI Quota
+# Full-Text HTML Extractor & Ad-Banner Filter for s2twp feeds (e.g. 藍點網)
 # =============================================================================
 
 _VOID_TAGS = {"br", "hr", "img", "source", "wbr"}
@@ -316,13 +318,66 @@ _CONTENT_CLASS_RE = re.compile(
     re.IGNORECASE,
 )
 _NOISE_CLASS_RE = re.compile(
-    r"(?:share|related|recommend|advert|ad-|ads-|comment|copyright|author-box|post-nav|breadcrumb|toc|tag-list|widget)",
+    r"(?:share|related|recommend|advert|ad-|ads-|adsbygoogle|comment|copyright|author-box|"
+    r"post-nav|breadcrumb|toc|tag-list|widget|banner|promo|sponsor|special-message|tuijian|hot-rec)",
+    re.IGNORECASE,
+)
+_AD_LINK_RE = re.compile(
+    r"(?:/go(?:\?|/|$)|ourl\.co/|aliyun\.com|cloud\.tencent\.com|qcloud\.com|u\.jd\.com|"
+    r"s\.click\.|bandwagon|racknerd|cloudcone|raksmart|vultr\.com|bwh8|aff=|cps=|promo)",
+    re.IGNORECASE,
+)
+_AD_IMG_SRC_RE = re.compile(
+    r"(?:(?:^|[/_-])(?:ad|ads|adv|gg|banner|promo|sponsor|vps|aliyun|tencent|qcloud|raksmart|racknerd|528)(?:[/_.-]|$)|"
+    r"GG_Notice|/public/images/(?:favicon|logo|contact))",
+    re.IGNORECASE,
+)
+_AD_IMG_ALT_RE = re.compile(
+    r"(?:輕量伺服器|轻量服务器|伺服器補貨|服务器补货|VPS|528\s*元|99\s*元|立即選購|立即选购|限時搶購|限时抢购|推廣|推广|廣告|广告|雲主機|云主机)",
+    re.IGNORECASE,
+)
+_PROMO_TEXT_RE = re.compile(
+    r"(?:熱門推薦|热门推荐).{0,30}(?:VPS|伺服器|服务器)|(?:僅需|仅需)\s*99\s*元/年|(?:僅需|仅需)\s*528\s*元|庫存有限售完即止|库存有限售完即止",
+    re.IGNORECASE,
+)
+_IMG_TAG_SRC_RE = re.compile(r'<img\b[^>]*\bsrc="([^"]+)"[^>]*>', re.IGNORECASE)
+_META_OG_IMG_RE = re.compile(
+    r'<meta\b[^>]*(?:property|name)=["\'](?:og:image|twitter:image)["\'][^>]*content=["\']([^"\']+)["\']|'
+    r'<meta\b[^>]*content=["\']([^"\']+)["\'][^>]*(?:property|name)=["\'](?:og:image|twitter:image)["\']',
     re.IGNORECASE,
 )
 
 
+def _is_banner_dimensions(attr_map: Dict[str, str]) -> bool:
+    try:
+        w = int(re.sub(r"\D", "", attr_map.get("width", "")) or "0")
+        h = int(re.sub(r"\D", "", attr_map.get("height", "")) or "0")
+        if w >= 400 and 0 < h <= 180 and (w / h) >= 3.2:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _is_ad_image(src: str, alt: str, parent_href: str, seen_text_chars: int, attr_map: Dict[str, str]) -> bool:
+    if not src or src.startswith("data:"):
+        return True
+    if _AD_IMG_SRC_RE.search(src):
+        return True
+    if alt and _AD_IMG_ALT_RE.search(alt):
+        return True
+    if parent_href and _AD_LINK_RE.search(parent_href):
+        return True
+    # Clickable banner right at the very top of entry-content before any article text
+    if parent_href and seen_text_chars < 20:
+        return True
+    if _is_banner_dimensions(attr_map):
+        return True
+    return False
+
+
 class _ArticleContentExtractor(HTMLParser):
-    """Lightweight stdlib HTML parser that extracts clean WordPress/blog article body HTML."""
+    """Lightweight stdlib HTML parser that extracts clean WordPress/blog article body HTML without ad banners."""
 
     def __init__(self, base_url: str, target_mode: str = "class") -> None:
         super().__init__(convert_charrefs=False)
@@ -332,6 +387,8 @@ class _ArticleContentExtractor(HTMLParser):
         self.capture_depth = 0
         self.skip_depth = 0
         self.done = False
+        self.seen_text_chars = 0
+        self.link_stack: List[str] = []
         self.chunks: List[str] = []
 
     def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
@@ -377,16 +434,18 @@ class _ArticleContentExtractor(HTMLParser):
                 or attr_map.get("src")
                 or ""
             ).strip()
-            if not src or src.startswith("data:"):
+            src = urllib.parse.urljoin(self.base_url, src) if src else ""
+            alt = attr_map.get("alt", "").strip()
+            parent_href = self.link_stack[-1] if self.link_stack else ""
+            if _is_ad_image(src, alt, parent_href, self.seen_text_chars, attr_map):
                 return
-            src = urllib.parse.urljoin(self.base_url, src)
-            alt = html.escape(attr_map.get("alt", ""), quote=True)
-            self.chunks.append(f'<img src="{html.escape(src, quote=True)}" alt="{alt}" />')
+            self.chunks.append(f'<img src="{html.escape(src, quote=True)}" alt="{html.escape(alt, quote=True)}" />')
         elif t == "a":
             href = (attr_map.get("href") or "").strip()
-            if href and not href.lower().startswith("javascript:"):
-                href = urllib.parse.urljoin(self.base_url, href)
-                self.chunks.append(f'<a href="{html.escape(href, quote=True)}">')
+            resolved = urllib.parse.urljoin(self.base_url, href) if href and not href.lower().startswith("javascript:") else ""
+            self.link_stack.append(resolved)
+            if resolved:
+                self.chunks.append(f'<a href="{html.escape(resolved, quote=True)}">')
             else:
                 self.chunks.append("<a>")
         elif t in _VOID_TAGS:
@@ -411,11 +470,15 @@ class _ArticleContentExtractor(HTMLParser):
             self.skip_depth -= 1
             return
 
+        if t == "a" and self.link_stack:
+            self.link_stack.pop()
+
         if t in _ALLOWED_TAGS:
             self.chunks.append(f"</{t}>")
 
     def handle_data(self, data: str) -> None:
         if self.capturing and self.skip_depth == 0:
+            self.seen_text_chars += len(data.strip())
             self.chunks.append(data)
 
     def handle_entityref(self, name: str) -> None:
@@ -425,6 +488,40 @@ class _ArticleContentExtractor(HTMLParser):
     def handle_charref(self, name: str) -> None:
         if self.capturing and self.skip_depth == 0:
             self.chunks.append(f"&#{name};")
+
+
+def clean_empty_wrappers(body_html: str) -> str:
+    cleaned = body_html
+    for _ in range(3):
+        cleaned = re.sub(r"<a\b[^>]*>\s*</a>", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"<(?:p|figure|div|strong|b|em|span)\b[^>]*>\s*(?:<br\s*/?>\s*)*</(?:p|figure|div|strong|b|em|span)>", "", cleaned, flags=re.IGNORECASE)
+    return cleaned.strip()
+
+
+def strip_promo_paragraphs(body_html: str) -> str:
+    def _drop_if_promo(match: re.Match) -> str:
+        block = match.group(0)
+        if _PROMO_TEXT_RE.search(strip_html(block)):
+            return ""
+        return block
+
+    cleaned = re.sub(r"<(?:p|blockquote|li)\b[^>]*>[\s\S]*?</(?:p|blockquote|li)>", _drop_if_promo, body_html, flags=re.IGNORECASE)
+    return clean_empty_wrappers(cleaned)
+
+
+def extract_og_image(page_html: str, base_url: str) -> Optional[str]:
+    if not page_html:
+        return None
+    m = _META_OG_IMG_RE.search(page_html[:30000])
+    if not m:
+        return None
+    raw = (m.group(1) or m.group(2) or "").strip()
+    if not raw:
+        return None
+    resolved = urllib.parse.urljoin(base_url, html.unescape(raw))
+    if _AD_IMG_SRC_RE.search(resolved):
+        return None
+    return resolved
 
 
 def extract_article_body_html(page_html: str, base_url: str) -> Optional[str]:
@@ -437,11 +534,41 @@ def extract_article_body_html(page_html: str, base_url: str) -> Optional[str]:
             parser.close()
         except Exception:
             continue
-        body_html = "".join(parser.chunks).strip()
-        body_html = re.sub(r"(?:<p>\s*</p>\s*)+", "", body_html)
-        if len(strip_html(body_html)) >= 80:
+        body_html = strip_promo_paragraphs("".join(parser.chunks))
+        if len(strip_html(body_html)) >= 45:
             return body_html
     return None
+
+
+def strip_repeated_site_images(html_map: Dict[str, str], og_map: Dict[str, str]) -> Tuple[Dict[str, str], Dict[str, str], int]:
+    """
+    Deterministic site-wide banner killer: any image URL appearing across >= 2 distinct articles
+    in the same feed is a rotating site banner/logo, never an article-specific illustration.
+    """
+    img_counter: collections.Counter = collections.Counter()
+    for body_html in html_map.values():
+        unique_srcs = set(_IMG_TAG_SRC_RE.findall(body_html))
+        for src in unique_srcs:
+            img_counter[src] += 1
+
+    repeated_imgs = {src for src, cnt in img_counter.items() if cnt >= 2}
+
+    og_counter = collections.Counter(og_map.values())
+    repeated_ogs = {src for src, cnt in og_counter.items() if cnt >= 2} | repeated_imgs
+
+    cleaned_html: Dict[str, str] = {}
+    for link, body_html in html_map.items():
+        if repeated_imgs:
+            new_body = _IMG_TAG_SRC_RE.sub(
+                lambda m: "" if m.group(1) in repeated_imgs else m.group(0),
+                body_html,
+            )
+            cleaned_html[link] = clean_empty_wrappers(new_body)
+        else:
+            cleaned_html[link] = body_html
+
+    cleaned_og = {link: src for link, src in og_map.items() if src and src not in repeated_ogs}
+    return (cleaned_html, cleaned_og, len(repeated_imgs))
 
 
 def _fetch_article_html(url: str) -> Optional[str]:
@@ -466,14 +593,16 @@ def populate_s2twp_fulltext(
     feed_cfg: Dict[str, Any],
     parsed: feedparser.FeedParserDict,
     fulltext_cache: Dict[str, Dict[str, Any]],
-) -> Tuple[Dict[str, str], int]:
+) -> Tuple[Dict[str, str], Dict[str, str], int]:
     """
-    Fetches and converts full article HTML for s2twp feeds (cached by URL).
-    Returns (url_to_zh_tw_html_map, fulltext_count).
+    Fetches and converts full article HTML for s2twp feeds (cached by URL, schema-versioned).
+    Also strips any rotating ad banners repeated across multiple articles.
+    Returns (url_to_zh_tw_html_map, url_to_clean_og_image_map, fulltext_count).
     """
     now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
     to_fetch: List[Tuple[str, str]] = []
     result_map: Dict[str, str] = {}
+    og_map: Dict[str, str] = {}
 
     for entry in parsed.entries[:MAX_ITEMS_PER_MIRROR]:
         link = (entry.get("link") or "").strip()
@@ -481,41 +610,64 @@ def populate_s2twp_fulltext(
             continue
         k = url_key(link)
         cached = fulltext_cache.get(k)
-        if cached and cached.get("html"):
+        if cached and cached.get("html") and cached.get("v") == FULLTEXT_SCHEMA_VERSION:
             result_map[link] = cached["html"]
+            if cached.get("og_image"):
+                og_map[link] = cached["og_image"]
         else:
             to_fetch.append((k, link))
 
     if to_fetch:
-        log(f"[FULLTEXT] {feed_cfg['name']}: fetching {len(to_fetch)} new article(s)...")
+        log(f"[FULLTEXT] {feed_cfg['name']}: fetching {len(to_fetch)} article(s) (schema v{FULLTEXT_SCHEMA_VERSION})...")
         fetched_ok = 0
 
-        def _worker(item: Tuple[str, str]) -> Tuple[str, str, Optional[str]]:
+        def _worker(item: Tuple[str, str]) -> Tuple[str, str, Optional[str], Optional[str]]:
             k, link = item
             raw_page = _fetch_article_html(link)
             if not raw_page:
-                return (k, link, None)
+                return (k, link, None, None)
             extracted = extract_article_body_html(raw_page, base_url=link)
+            og_img = extract_og_image(raw_page, base_url=link)
             if not extracted:
-                return (k, link, None)
-            return (k, link, convert_html_s2twp(extracted))
+                return (k, link, None, og_img)
+            return (k, link, convert_html_s2twp(extracted), og_img)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            for k, link, zh_html in pool.map(_worker, to_fetch):
+            for k, link, zh_html, og_img in pool.map(_worker, to_fetch):
                 if zh_html:
-                    fulltext_cache[k] = {"url": link, "html": zh_html, "ts": now_iso}
+                    fulltext_cache[k] = {
+                        "v": FULLTEXT_SCHEMA_VERSION,
+                        "url": link,
+                        "html": zh_html,
+                        "og_image": og_img or "",
+                        "ts": now_iso,
+                    }
                     result_map[link] = zh_html
+                    if og_img:
+                        og_map[link] = og_img
                     fetched_ok += 1
 
-        log(f"[FULLTEXT] {feed_cfg['name']}: fetched & converted {fetched_ok}/{len(to_fetch)} new article(s).")
+        log(f"[FULLTEXT] {feed_cfg['name']}: fetched & converted {fetched_ok}/{len(to_fetch)} article(s).")
 
-    return (result_map, len(result_map))
+    # Cross-article filter: drop any site-wide banner image repeated across >= 2 articles
+    result_map, og_map, removed_banners = strip_repeated_site_images(result_map, og_map)
+    if removed_banners > 0:
+        log(f"[FULLTEXT] {feed_cfg['name']}: stripped {removed_banners} repeated banner image URL(s) across articles.")
+        for link, clean_html in result_map.items():
+            k = url_key(link)
+            if k in fulltext_cache:
+                fulltext_cache[k]["html"] = clean_html
+                fulltext_cache[k]["og_image"] = og_map.get(link, "")
+
+    return (result_map, og_map, len(result_map))
 
 
 def prune_fulltext_cache(cache: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
     cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=FULLTEXT_TTL_DAYS)
     kept: List[Tuple[str, Dict[str, Any], dt.datetime]] = []
     for k, v in cache.items():
+        if v.get("v") != FULLTEXT_SCHEMA_VERSION:
+            continue
         try:
             ts = dt.datetime.fromisoformat(v.get("ts", ""))
             if ts.tzinfo is None:
@@ -1033,6 +1185,7 @@ def build_mirror_rss_xml(
     parsed: feedparser.FeedParserDict,
     title_map: Dict[str, str],
     fulltext_map: Optional[Dict[str, str]] = None,
+    og_image_map: Optional[Dict[str, str]] = None,
 ) -> Tuple[str, int, int]:
     """Returns (xml_text, total_items, translated_items)."""
     channel_title = feed_cfg["name"]
@@ -1105,6 +1258,8 @@ def build_mirror_rss_xml(
                 author = CC_S2TWP.convert(author)
             if fulltext_map and link in fulltext_map:
                 content_html = fulltext_map[link]
+                # Remove any stray <img> inside summary so Feeder won't pick an ad image from <description>
+                summary_html = re.sub(r"<img\b[^>]*>", "", summary_html, flags=re.IGNORECASE)
 
         lines.append("    <item>")
         lines.append(f"      <title>{xml_escape(clean_xml_text(final_title))}</title>")
@@ -1121,15 +1276,21 @@ def build_mirror_rss_xml(
             lines.append(f"      <content:encoded>{wrap_cdata(content_html)}</content:encoded>")
 
         added_media = set()
+        if og_image_map and link in og_image_map:
+            og_u = og_image_map[link]
+            if og_u:
+                lines.append(f'      <media:thumbnail url="{xml_escape(clean_xml_text(og_u))}" />')
+                added_media.add(og_u)
+
         for thumb in entry.get("media_thumbnail") or []:
             u = thumb.get("url")
-            if u and u not in added_media:
+            if u and u not in added_media and not _AD_IMG_SRC_RE.search(u):
                 lines.append(f'      <media:thumbnail url="{xml_escape(clean_xml_text(u))}" />')
                 added_media.add(u)
 
         for mc in entry.get("media_content") or []:
             u = mc.get("url")
-            if u and u not in added_media:
+            if u and u not in added_media and not _AD_IMG_SRC_RE.search(u):
                 mtype = mc.get("type") or ""
                 type_attr = f' type="{xml_escape(clean_xml_text(mtype))}"' if mtype else ""
                 lines.append(f'      <media:content url="{xml_escape(clean_xml_text(u))}"{type_attr} />')
@@ -1137,7 +1298,7 @@ def build_mirror_rss_xml(
 
         for enc in entry.get("enclosures") or []:
             u = enc.get("href") or enc.get("url")
-            if u and u not in added_media:
+            if u and u not in added_media and not _AD_IMG_SRC_RE.search(u):
                 etype = enc.get("type") or "image/jpeg"
                 elen = enc.get("length") or "0"
                 lines.append(
@@ -1478,7 +1639,7 @@ def main() -> int:
     if pending_trans:
         translate_titles_batch(pending_trans, trans_cache)
 
-    # 3. Write 13 mirrored XML files (with full-text s2twp for 藍點網 + local cache backup)
+    # 3. Write 13 mirrored XML files (with ad-stripped full-text s2twp for 藍點網 + local cache backup)
     mirror_status: List[Dict[str, Any]] = []
     for cfg in FEEDS:
         if cfg["mode"] not in ("translate", "s2twp"):
@@ -1491,6 +1652,7 @@ def main() -> int:
         if parsed:
             tmap: Dict[str, str] = {}
             ft_map: Dict[str, str] = {}
+            og_map: Dict[str, str] = {}
             ft_count = 0
 
             if cfg["mode"] == "translate":
@@ -1500,9 +1662,11 @@ def main() -> int:
                     if k in trans_cache and trans_cache[k].get("zh"):
                         tmap[orig] = trans_cache[k]["zh"]
             elif cfg["mode"] == "s2twp" and cfg.get("fetch_fulltext"):
-                ft_map, ft_count = populate_s2twp_fulltext(cfg, parsed, fulltext_cache)
+                ft_map, og_map, ft_count = populate_s2twp_fulltext(cfg, parsed, fulltext_cache)
 
-            xml_text, total_items, trans_items = build_mirror_rss_xml(cfg, parsed, tmap, fulltext_map=ft_map)
+            xml_text, total_items, trans_items = build_mirror_rss_xml(
+                cfg, parsed, tmap, fulltext_map=ft_map, og_image_map=og_map
+            )
             out_path.write_text(xml_text, encoding="utf-8")
             cache_xml_path.write_text(xml_text, encoding="utf-8")
             mirror_status.append({
